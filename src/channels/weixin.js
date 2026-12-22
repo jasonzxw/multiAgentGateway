@@ -121,30 +121,137 @@ export function evaluateWeixinAccess(msg, allowedUserIds = []) {
   };
 }
 
+function extractQuoteFromRef(ref) {
+  if (!ref || typeof ref !== 'object') return { quotedText: '', refMsgId: '' };
+  const textCandidates = [
+    ref.message_item?.text_item?.text,
+    ref.message_item?.voice_item?.text,
+    ref.text_item?.text,
+    ref.content,
+    ref.text,
+    ref.title,
+  ];
+  let quotedText = '';
+  for (const cand of textCandidates) {
+    if (typeof cand === 'string' && cand.trim()) {
+      quotedText = cand.trim();
+      break;
+    }
+  }
+  const idCandidates = [
+    ref.svr_id,
+    ref.message_id,
+    ref.msg_id,
+    ref.id,
+    ref.message_item?.svr_id,
+    ref.message_item?.message_id,
+    ref.message_item?.msg_id,
+  ];
+  let refMsgId = '';
+  for (const id of idCandidates) {
+    if (id !== undefined && id !== null && String(id).trim() && String(id).trim() !== '0') {
+      refMsgId = String(id).trim();
+      break;
+    }
+  }
+  return { quotedText, refMsgId };
+}
+
+/**
+ * Extract both quoted text and referenced server message ID across all known WeChat iLink ref_msg shapes.
+ */
+export function extractWeixinQuotedInfo(msg) {
+  let quotedText = '';
+  let refMsgId = '';
+
+  const refObjects = [];
+  const items = Array.isArray(msg?.item_list) ? msg.item_list : [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.ref_msg) refObjects.push(item.ref_msg);
+    if (item.text_item?.ref_msg) refObjects.push(item.text_item.ref_msg);
+    if (item.voice_item?.ref_msg) refObjects.push(item.voice_item.ref_msg);
+  }
+  if (msg?.ref_msg) refObjects.push(msg.ref_msg);
+  if (msg?.quote_msg) refObjects.push(msg.quote_msg);
+  if (msg?.quoted_msg) refObjects.push(msg.quoted_msg);
+
+  for (const ref of refObjects) {
+    const info = extractQuoteFromRef(ref);
+    if (!quotedText && info.quotedText) quotedText = info.quotedText;
+    if (!refMsgId && info.refMsgId) refMsgId = info.refMsgId;
+  }
+
+  if (!refMsgId) {
+    for (const topId of [msg?.ref_msg_id, msg?.reply_to_msg_id, msg?.refer_msg_id]) {
+      if (topId !== undefined && topId !== null && String(topId).trim() && String(topId).trim() !== '0') {
+        refMsgId = String(topId).trim();
+        break;
+      }
+    }
+  }
+
+  return { quotedText, refMsgId };
+}
+
+/**
+ * Sanitized diagnostic summary of an inbound iLink message payload (redacts secrets/tokens).
+ */
+export function summarizeInboundWeixinPayload(msg) {
+  const REDACT_KEYS = new Set(['context_token', 'aes_key', 'aeskey', 'encrypt_query_param', 'encrypted_query_param', 'bot_token']);
+  const sanitize = (val, depth = 0) => {
+    if (val === null || val === undefined) return val;
+    if (typeof val === 'string') return val.length > 100 ? `${val.slice(0, 100)}…(${val.length})` : val;
+    if (typeof val !== 'object') return val;
+    if (depth >= 8) return '[depth-limit]';
+    if (Array.isArray(val)) return val.slice(0, 6).map((v) => sanitize(v, depth + 1));
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (REDACT_KEYS.has(k.toLowerCase())) {
+        out[k] = '<redacted>';
+      } else {
+        out[k] = sanitize(v, depth + 1);
+      }
+    }
+    return out;
+  };
+  try {
+    return JSON.stringify(sanitize(msg));
+  } catch {
+    return '(unserializable)';
+  }
+}
+
 /**
  * Extract readable text (and optional quoted reference context) from an iLink message's item_list.
  */
 export function extractWeixinText(msg) {
   const items = Array.isArray(msg?.item_list) ? msg.item_list : [];
   const parts = [];
+  const topQuote = extractQuoteFromRef(msg?.ref_msg || msg?.quote_msg || msg?.quoted_msg).quotedText;
+  let appliedQuote = false;
 
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
     // type 1 = text
     if (item.type === 1 && item.text_item?.text) {
       let text = String(item.text_item.text).trim();
-      const refTitle = item.ref_msg?.title ? String(item.ref_msg.title).trim() : '';
-      const refText = item.ref_msg?.message_item?.text_item?.text
-        ? String(item.ref_msg.message_item.text_item.text).trim()
-        : '';
-      const quote = refText || refTitle;
+      const itemQuote = extractQuoteFromRef(item.ref_msg || item.text_item?.ref_msg).quotedText;
+      const quote = itemQuote || (!appliedQuote ? topQuote : '');
       if (quote) {
+        appliedQuote = true;
         text = `[引用消息: ${quote.slice(0, 200)}]\n${text}`;
       }
       if (text) parts.push(text);
     } else if (item.type === 3 && item.voice_item?.text) {
       // type 3 = voice with ASR transcript
-      const asr = String(item.voice_item.text).trim();
+      let asr = String(item.voice_item.text).trim();
+      const itemQuote = extractQuoteFromRef(item.ref_msg || item.voice_item?.ref_msg).quotedText;
+      const quote = itemQuote || (!appliedQuote ? topQuote : '');
+      if (quote) {
+        appliedQuote = true;
+        asr = `[引用消息: ${quote.slice(0, 200)}]\n${asr}`;
+      }
       if (asr) parts.push(asr);
     }
   }
@@ -161,17 +268,7 @@ export function extractWeixinText(msg) {
  * Extract raw quoted text from an iLink message's `ref_msg` (for matching historical threads).
  */
 export function extractWeixinQuotedText(msg) {
-  const items = Array.isArray(msg?.item_list) ? msg.item_list : [];
-  for (const item of items) {
-    if (!item || typeof item !== 'object' || !item.ref_msg) continue;
-    const refText = item.ref_msg?.message_item?.text_item?.text
-      ? String(item.ref_msg.message_item.text_item.text).trim()
-      : '';
-    const refTitle = item.ref_msg?.title ? String(item.ref_msg.title).trim() : '';
-    const quote = refText || refTitle;
-    if (quote) return quote;
-  }
-  return '';
+  return extractWeixinQuotedInfo(msg).quotedText;
 }
 
 /**
@@ -234,6 +331,19 @@ export function saveWeixinCursor(cursor, cursorPath = DEFAULT_WEIXIN_CURSOR_PATH
   }
 }
 
+/**
+ * Parse iLink JSON while preserving 64-bit integer message IDs (> Number.MAX_SAFE_INTEGER)
+ * as exact strings so quote-reply `ref_msg.message_item.msg_id` matches `message_id` bit-for-bit.
+ */
+export function parseIlinkJson(raw) {
+  if (!raw) return {};
+  const safeRaw = String(raw).replace(
+    /("(?:message_id|msg_id|svr_id|root_id|parent_id)"\s*:\s*)(-?\d{16,})\b/g,
+    '$1"$2"',
+  );
+  return JSON.parse(safeRaw);
+}
+
 export async function callIlinkApi(
   {
     baseUrl = DEFAULT_WEIXIN_BASE_URL,
@@ -267,7 +377,7 @@ export async function callIlinkApi(
     const raw = await res.text();
     let data = {};
     try {
-      data = raw ? JSON.parse(raw) : {};
+      data = raw ? parseIlinkJson(raw) : {};
     } catch {
       data = { raw };
     }
@@ -302,7 +412,7 @@ export async function getWeixinUpdates(
 }
 
 export async function sendWeixinReply(
-  { baseUrl = DEFAULT_WEIXIN_BASE_URL, botToken, toUserId, contextToken, text },
+  { baseUrl = DEFAULT_WEIXIN_BASE_URL, botToken, toUserId, contextToken, text, onSentKey = null },
   fetchImpl = fetch,
 ) {
   const chunks = chunkWeixinText(text);
@@ -345,7 +455,22 @@ export async function sendWeixinReply(
     if (res?.ret && res.ret !== 0) {
       throw new Error(`iLink sendmessage 返回错误 ret=${res.ret} errcode=${res.errcode || ''} errmsg=${res.errmsg || ''}`);
     }
-    lastClientId = `wx:${toUserId}:${clientId}`;
+    const serverMsgId =
+      res?.message_id ||
+      res?.msg_id ||
+      res?.svr_id ||
+      res?.data?.message_id ||
+      res?.data?.msg_id ||
+      res?.data?.svr_id ||
+      '';
+    lastClientId = `wx:${toUserId}:${serverMsgId || clientId}`;
+    if (typeof onSentKey === 'function') {
+      try {
+        onSentKey(lastClientId);
+      } catch {
+        // ignore
+      }
+    }
   }
   return lastClientId;
 }
@@ -390,8 +515,16 @@ export async function sendWeixinMediaFile(
   if (res?.ret && res.ret !== 0) {
     throw new Error(`iLink sendmessage(media) 返回错误 ret=${res.ret} errcode=${res.errcode || ''} errmsg=${res.errmsg || ''}`);
   }
+  const serverMsgId =
+    res?.message_id ||
+    res?.msg_id ||
+    res?.svr_id ||
+    res?.data?.message_id ||
+    res?.data?.msg_id ||
+    res?.data?.svr_id ||
+    '';
   return {
-    messageKey: `wx:${toUserId}:${clientId}`,
+    messageKey: `wx:${toUserId}:${serverMsgId || clientId}`,
     fileName: uploaded.fileName,
     kind: uploaded.kind,
   };
@@ -422,7 +555,7 @@ function startWeixinAccountPoller({
     return accounts.find((acc) => acc.id === accountId) || null;
   }
 
-  async function safeReply({ account, toUserId, contextToken, text }) {
+  async function safeReply({ account, toUserId, contextToken, text, onSentKey = null }) {
     const effectiveToken = contextToken || latestContextTokens.get(toUserId) || '';
     try {
       return await sendWeixinReply(
@@ -432,6 +565,7 @@ function startWeixinAccountPoller({
           toUserId,
           contextToken: effectiveToken,
           text,
+          onSentKey,
         },
         fetchImpl,
       );
@@ -452,6 +586,8 @@ function startWeixinAccountPoller({
       const last = items[items.length - 1];
       const combinedText = items.map((it) => it.text).filter(Boolean).join('\n\n');
       const firstQuoted = items.find((it) => it.quotedText)?.quotedText || '';
+      const firstParentKey = items.find((it) => it.parentMessageKey)?.parentMessageKey || '';
+      const firstRootKey = items.find((it) => it.rootMessageKey)?.rootMessageKey || '';
       const weixinInboxDir = config?.weixin?.inboxDir || DEFAULT_WEIXIN_INBOX_DIR;
       const sessions = getSessionStore(config.sessionTimeoutMinutes);
 
@@ -463,8 +599,8 @@ function startWeixinAccountPoller({
         channel: 'weixin',
         chatKey: last.chatKey,
         messageKey: last.messageKey,
-        parentMessageKey: '',
-        rootMessageKey: '',
+        parentMessageKey: firstParentKey,
+        rootMessageKey: firstRootKey,
         quotedText: firstQuoted,
         rawChatId: last.rawChatId,
         rawMessageId: last.rawMessageId,
@@ -492,11 +628,18 @@ function startWeixinAccountPoller({
             }
           }
 
+          const linkKey = (k) => {
+            if (options?.threadId && k) {
+              sessions.linkMessage(k, options.threadId);
+            }
+          };
+
           const sentKey = await safeReply({
             account,
             toUserId: last.rawChatId,
             contextToken: last.contextToken,
             text: textToSend,
+            onSentKey: linkKey,
           });
 
           // Automatically upload and push local generated files/images referenced in final replies!
@@ -532,6 +675,7 @@ function startWeixinAccountPoller({
                   },
                   fetchImpl,
                 );
+                linkKey(sentMedia.messageKey);
                 log(
                   'info',
                   `[weixin:${account.name}] Auto-uploaded ${sentMedia.kind} "${sentMedia.fileName}" -> ${last.rawChatId}`,
@@ -604,7 +748,14 @@ function startWeixinAccountPoller({
     }
 
     const extracted = extractWeixinText(msg);
-    const quotedText = extractWeixinQuotedText(msg);
+    const quoteInfo = extractWeixinQuotedInfo(msg);
+    const quotedText = quoteInfo.quotedText;
+    if (quoteInfo.refMsgId || quotedText) {
+      log(
+        'info',
+        `[weixin:${account.name}] Quote-reply detected (refMsgId=${quoteInfo.refMsgId || '-'}, hasText=${Boolean(quotedText)})`,
+      );
+    }
     const mediaDescriptors = extractMediaDescriptors(msg);
     const savedAttachments = [];
     const failedAttachments = [];
@@ -657,11 +808,15 @@ function startWeixinAccountPoller({
     const safeAcc = sanitizeAccountId(account.id);
     const chatKey = `wx:${safeAcc}:${access.userId}`;
     const messageKey = `wx:${safeAcc}:${access.userId}:${access.messageId}`;
+    const parentMessageKey = quoteInfo.refMsgId ? `wx:${safeAcc}:${access.userId}:${quoteInfo.refMsgId}` : '';
+    const rootMessageKey = quoteInfo.refMsgId ? `wx:${access.userId}:${quoteInfo.refMsgId}` : '';
 
     coalescer.windowMs = config.coalesceWindowMs ?? 1500;
     await coalescer.push(chatKey, {
       chatKey,
       messageKey,
+      parentMessageKey,
+      rootMessageKey,
       quotedText,
       rawChatId: access.userId,
       rawMessageId: access.messageId,

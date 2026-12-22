@@ -16,6 +16,7 @@ import {
   sendTelegramMediaFile,
 } from '../src/channels/telegram.js';
 import { extractOutboundLocalFiles } from '../src/channels/weixin-media.js';
+import { parseIlinkJson, extractWeixinQuotedInfo, sendWeixinReply } from '../src/channels/weixin.js';
 import { parseUserCommand } from '../src/message.js';
 import { SessionStore } from '../src/session.js';
 import { dispatchChannelMessage } from '../src/dispatcher.js';
@@ -475,6 +476,88 @@ test('parseUserCommand & dispatcher handle /stop, /reload, /rename, and /del', a
     assert.match(replies[3], /正在平滑重启独立网关/);
     await new Promise((r) => setTimeout(r, 350));
     assert.equal(reloadTriggered, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('parseIlinkJson preserves 64-bit message_id strings and restores WeChat ID-only ref_msg quotes', async () => {
+  const rawResp = '{"message_id":7541098646010687624}';
+  const parsed = parseIlinkJson(rawResp);
+  assert.equal(parsed.message_id, '7541098646010687624');
+
+  const sentKey = await sendWeixinReply(
+    {
+      botToken: 'tok_test',
+      toUserId: 'user1@im.wechat',
+      contextToken: 'ctx_1',
+      text: '明天南京多云转阴 2~11℃',
+    },
+    async () => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      text: async () => rawResp,
+    }),
+  );
+  assert.equal(sentKey, 'wx:user1@im.wechat:7541098646010687624');
+
+  const inboundQuoteMsg = {
+    message_id: '7541106854610499111',
+    from_user_id: 'user1@im.wechat',
+    item_list: [
+      {
+        type: 1,
+        text_item: { text: '后天天气怎么样' },
+        ref_msg: {
+          message_item: {
+            type: 0,
+            msg_id: '7541098646010687624',
+          },
+        },
+      },
+    ],
+  };
+
+  const qInfo = extractWeixinQuotedInfo(inboundQuoteMsg);
+  assert.equal(qInfo.refMsgId, '7541098646010687624');
+  assert.equal(qInfo.quotedText, '');
+
+  const tmp = makeTempDir('gw-wx-quote-');
+  try {
+    const sessions = new SessionStore({
+      filePath: path.join(tmp, 'sessions.json'),
+      sessionTimeoutMs: 15 * 60 * 1000,
+    });
+    const chatKey = 'wx:acc1:user1@im.wechat';
+    const threadA = sessions.recordUserTurn({
+      chatId: chatKey,
+      userMessageId: 'wx:acc1:user1@im.wechat:7541098646010687001',
+      conversationId: 'conv-nanjing-weather',
+      userText: '明天南京天气怎么样',
+      agent: 'antigravity',
+    });
+    sessions.linkMessage(sentKey, threadA.id);
+
+    // Start a completely different newer thread B
+    const threadB = sessions.recordUserTurn({
+      chatId: chatKey,
+      userMessageId: 'wx:acc1:user1@im.wechat:7541104094825576111',
+      conversationId: 'conv-other-topic',
+      userText: '你是谁',
+      agent: 'antigravity',
+    });
+    assert.notEqual(threadA.id, threadB.id);
+
+    // Quote thread A's bot message by ID-only ref_msg -> must resolve back to thread A!
+    const resolved = sessions.resolveThread({
+      chatId: chatKey,
+      parentId: `wx:acc1:user1@im.wechat:${qInfo.refMsgId}`,
+      rootId: `wx:user1@im.wechat:${qInfo.refMsgId}`,
+      quotedText: qInfo.quotedText,
+    });
+    assert.equal(resolved?.id, threadA.id);
+    assert.equal(resolved?.lastConversationId, 'conv-nanjing-weather');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

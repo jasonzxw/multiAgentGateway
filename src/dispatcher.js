@@ -455,7 +455,12 @@ export async function dispatchChannelMessage({
             '（15 分钟内直接回复将延续同一会话；发 /new 重置并恢复默认 Antigravity）',
           ].join('\n');
 
-    const ackMsgKey = await replyFn(ackText, { kind: 'ack', agent: targetAgent.id, topic: thread.topic });
+    const ackMsgKey = await replyFn(ackText, {
+      kind: 'ack',
+      agent: targetAgent.id,
+      topic: thread.topic,
+      threadId: thread.id,
+    });
     sessions.linkMessage(ackMsgKey, thread.id);
 
     const completionPromise = (async () => {
@@ -492,6 +497,7 @@ export async function dispatchChannelMessage({
           conversationId: nextSessionId,
           agent: targetAgent.id,
           topic: thread.topic,
+          threadId: thread.id,
           generatedFiles: Array.isArray(result?.generatedFiles) ? result.generatedFiles : [],
         });
         sessions.linkMessage(sentKey, thread.id);
@@ -664,7 +670,12 @@ export async function dispatchChannelMessage({
             : '上下文：全新对话（后续 15 分钟内直接回复或引用本消息都会发进同一会话）',
         ].join('\n');
 
-  const ackMsgKey = await replyFn(ackText, { kind: 'ack', agent: 'antigravity', topic: thread.topic });
+  const ackMsgKey = await replyFn(ackText, {
+    kind: 'ack',
+    agent: 'antigravity',
+    topic: thread.topic,
+    threadId: thread.id,
+  });
   sessions.linkMessage(ackMsgKey, thread.id);
 
   if (conversationId && conversationId !== 'unknown') {
@@ -705,6 +716,7 @@ export async function dispatchChannelMessage({
           conversationId,
           agent: 'antigravity',
           topic: thread.topic,
+          threadId: thread.id,
         });
         sessions.linkMessage(sentKey, thread.id);
         return sentKey;
