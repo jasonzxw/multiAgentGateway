@@ -1,5 +1,7 @@
 import {
   buildConversationPayload,
+  formatCommandsHelpText,
+  formatReplyBadge,
   parseUserCommand,
 } from './message.js';
 import {
@@ -21,11 +23,55 @@ import {
 } from './agents.js';
 import { resolveAntigravityRuntime } from './runtime.js';
 
+function formatRelativeAge(tsMs, nowMs = Date.now()) {
+  if (!tsMs) return '';
+  const diffSec = Math.max(0, Math.floor((nowMs - tsMs) / 1000));
+  if (diffSec < 60) return '刚刚';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr} 小时前`;
+  return `${Math.floor(diffHr / 24)} 天前`;
+}
+
+function formatTopicsListText(items = [], pendingTopic = '') {
+  const lines = ['🗂️ 最近会话与话题列表：'];
+  if (pendingTopic) {
+    lines.push(`- ⏳ 待开启新话题：「${pendingTopic}」（下条消息将自动绑定）`);
+  }
+  if (!items || items.length === 0) {
+    lines.push('（暂无历史话题记录）');
+  } else {
+    for (const item of items) {
+      const badge = formatReplyBadge({ agentId: item.agent, topic: item.topic });
+      const activeMark = item.isActive ? ' 👈 当前' : '';
+      const age = formatRelativeAge(item.updatedAt);
+      const preview = item.preview ? ` | ${item.preview}` : '';
+      lines.push(`${item.index}. ${badge}${activeMark}（${age}）${preview}`);
+    }
+  }
+  lines.push(
+    '',
+    '用法：',
+    '- 切回旧话题：/t <编号> 或 /t <话题名>',
+    '- 开新话题：/t 绘图bug 帮我查下样式（或先发 /t 绘图bug 再发语音）',
+  );
+  return lines.join('\n');
+}
+
+function withResultBadge(replyText, { agentId, agentLabel, topic }) {
+  const clean = String(replyText || '').trim();
+  if (!clean) return clean;
+  const badge = formatReplyBadge({ agentId, agentLabel, topic });
+  return `${badge}\n${clean}`;
+}
+
 /**
  * Channel-agnostic dispatcher shared by Feishu, Telegram, and WeChat adapters.
- * Supports multi-agent routing (defaulting to Antigravity) with /new reset,
- * /agents listing, /use <agent> switching, /<alias> <prompt> direct routing,
- * in-place continuation for Antigravity, and session resume for local CLI/HTTP agents.
+ * Supports multi-agent routing (defaulting to Antigravity), named topics (/t & /ls),
+ * command help (/order), compact anti-spam acks + result badges, WeChat quote-reply
+ * thread restoration, in-place continuation for Antigravity, and persistent session
+ * resume for local CLI/HTTP agents.
  */
 export async function dispatchChannelMessage({
   channel,
@@ -33,6 +79,7 @@ export async function dispatchChannelMessage({
   messageKey,
   parentMessageKey = '',
   rootMessageKey = '',
+  quotedText = '',
   rawChatId,
   rawMessageId,
   senderId,
@@ -57,8 +104,21 @@ export async function dispatchChannelMessage({
 
   const channelLabel = channel === 'telegram' ? 'Telegram' : channel === 'weixin' ? '微信' : '飞书';
   const agentRegistry = config.agents || buildAgentRegistry({}, { workspaceDir: config.workspaceDir });
+  const compactAck = config.compactAck !== false;
   const cmd = parseUserCommand(text, agentRegistry);
   const pinnedChatAgent = typeof sessions.getChatAgent === 'function' ? sessions.getChatAgent(chatKey) : '';
+
+  if (cmd.action === 'list_commands') {
+    await replyFn(formatCommandsHelpText(agentRegistry), { kind: 'system' });
+    return { status: 'commands_listed' };
+  }
+
+  if (cmd.action === 'list_topics') {
+    const items = typeof sessions.listChatThreads === 'function' ? sessions.listChatThreads(chatKey, 8) : [];
+    const pending = typeof sessions.getPendingTopic === 'function' ? sessions.getPendingTopic(chatKey) : '';
+    await replyFn(formatTopicsListText(items, pending), { kind: 'system' });
+    return { status: 'topics_listed', count: items.length };
+  }
 
   if (cmd.action === 'status') {
     const rt = resolveRuntimeFn({
@@ -67,6 +127,11 @@ export async function dispatchChannelMessage({
       runtimePath: config.antigravityRuntimePath,
     });
     const activeId = pinnedChatAgent || agentRegistry.defaultAgent;
+    const latestTid = chatKey ? sessions.state?.chatLatest?.[chatKey] : '';
+    const activeTopic =
+      (latestTid && sessions.state?.threads?.[latestTid]?.topic) ||
+      (typeof sessions.getPendingTopic === 'function' ? sessions.getPendingTopic(chatKey) : '') ||
+      '默认';
     const agStatus = rt.online
       ? `✅ 在线（来源: ${rt.source}, addr: ${rt.lsAddress}）`
       : `⚪ 离线（${rt.reason}，发 /gpt 仍可正常使用本地 ChatGPT/Codex）`;
@@ -75,6 +140,7 @@ export async function dispatchChannelMessage({
       '📡 Multi-Agent Gateway 运行状态',
       `- 网关进程 PID：${process.pid}（运行 ${Math.floor(process.uptime())} 秒）`,
       `- 当前会话 Agent：${activeId}（默认：${agentRegistry.defaultAgent}）`,
+      `- 当前活跃话题：${activeTopic}`,
       `- Antigravity 探针：${agStatus}`,
       `- ChatGPT / Codex：${codexStatus}`,
       `- 工作目录：${config.workspaceDir || process.cwd()}`,
@@ -120,11 +186,69 @@ export async function dispatchChannelMessage({
     const isDefault = requestedAgent.id === agentRegistry.defaultAgent;
     const tip = isDefault
       ? '已恢复默认引擎。'
-      : `后续消息将默认发给 ${requestedAgent.label}（发 /use ${agentRegistry.defaultAgent} 或 /new 可切回默认）。`;
-    await replyFn(`✅ 当前${channelLabel}会话已切换到 **${requestedAgent.label}** (${requestedAgent.id})\n${tip}`, {
+      : `后续消息/语音将默认发给 ${requestedAgent.label}（发 /use ${agentRegistry.defaultAgent} 或 /new 切回默认）。`;
+    await replyFn(`✅ 已切换到 ${requestedAgent.label} (${requestedAgent.id})\n${tip}`, {
       kind: 'system',
     });
     return { status: 'agent_switched', agent: requestedAgent.id };
+  }
+
+  // Handle `/t <nameOrIdx> [optional prompt]`
+  let explicitTopicName = '';
+  let forcedThread = null;
+  let forceStartFreshTopic = false;
+  if (cmd.action === 'topic') {
+    const target = String(cmd.topic || '').trim();
+    const isNumericIndex = /^\d+$/.test(target);
+
+    if (isNumericIndex) {
+      const idx = Number(target);
+      const list = typeof sessions.listChatThreads === 'function' ? sessions.listChatThreads(chatKey, 20) : [];
+      const hit = list.find((item) => item.index === idx);
+      if (!hit) {
+        await replyFn(`❌ 未找到编号为 #${idx} 的历史话题，请先发 /ls 查看可用编号。`, { kind: 'error' });
+        return { status: 'topic_not_found', topic: target };
+      }
+      forcedThread = typeof sessions.activateThread === 'function' ? sessions.activateThread(chatKey, hit.id) : null;
+      explicitTopicName = forcedThread?.topic || '';
+      if (!cmd.text) {
+        const badge = formatReplyBadge({ agentId: forcedThread?.agent || 'antigravity', topic: explicitTopicName });
+        await replyFn(`✅ 已切回话题 #${idx} ${badge}（${hit.preview || '历史会话'}），直接发消息或语音即可续聊。`, {
+          kind: 'system',
+        });
+        return { status: 'topic_switched', threadId: hit.id, topic: explicitTopicName };
+      }
+    } else {
+      explicitTopicName = target;
+      const existing = typeof sessions.findThreadByTopic === 'function'
+        ? sessions.findThreadByTopic(chatKey, target)
+        : null;
+      if (existing) {
+        forcedThread = typeof sessions.activateThread === 'function'
+          ? sessions.activateThread(chatKey, existing.id)
+          : existing;
+        if (!cmd.text) {
+          const badge = formatReplyBadge({ agentId: forcedThread.agent || 'antigravity', topic: target });
+          await replyFn(`✅ 已切回话题 ${badge}，直接发消息或语音即可继续。`, { kind: 'system' });
+          return { status: 'topic_switched', threadId: existing.id, topic: target };
+        }
+      } else {
+        forceStartFreshTopic = true;
+        if (chatKey && sessions.state.chatLatest?.[chatKey]) {
+          delete sessions.state.chatLatest[chatKey];
+          sessions.save();
+        }
+        if (typeof sessions.setPendingTopic === 'function') {
+          sessions.setPendingTopic(chatKey, target);
+        }
+        if (!cmd.text) {
+          await replyFn(`✅ 已新建话题「${target}」，下一条消息或语音将开启该话题的独立会话（发 /ls 可随时切换）。`, {
+            kind: 'system',
+          });
+          return { status: 'topic_created', topic: target };
+        }
+      }
+    }
   }
 
   if (cmd.forceNew && !cmd.text) {
@@ -139,23 +263,36 @@ export async function dispatchChannelMessage({
     if (typeof sessions.clearChatAgent === 'function') {
       sessions.clearChatAgent(chatKey);
     }
+    if (typeof sessions.clearPendingTopic === 'function') {
+      sessions.clearPendingTopic(chatKey);
+    }
     await replyFn(
-      `✅ 已重置${channelLabel}会话上下文并恢复默认 Agent（Antigravity），下一条消息将开启全新对话。`,
+      `✅ 已重置${channelLabel}当前上下文并恢复默认 Agent（Antigravity）。历史命名话题仍保留在 /ls 中。`,
       { kind: 'system' },
     );
     return { status: 'reset' };
   }
 
-  let priorThread = sessions.resolveThread({
-    chatId: chatKey,
-    parentId: parentMessageKey,
-    rootId: rootMessageKey,
-    forceNew: cmd.forceNew,
-  });
+  let priorThread = forceStartFreshTopic
+    ? null
+    : forcedThread ||
+      sessions.resolveThread({
+        chatId: chatKey,
+        parentId: parentMessageKey,
+        rootId: rootMessageKey,
+        quotedText,
+        forceNew: cmd.forceNew,
+      });
+
+  const activeTopic =
+    explicitTopicName ||
+    priorThread?.topic ||
+    (typeof sessions.getPendingTopic === 'function' ? sessions.getPendingTopic(chatKey) : '') ||
+    '';
 
   // Resolve target agent:
   // 1. Explicit command prefix (/gpt ..., /codex ..., /agent <name> ...)
-  // 2. Existing active thread's agent (when continuing a thread)
+  // 2. Existing active thread's agent (when continuing a thread or quote-replying)
   // 3. Chat-level pinned agent (/use <agent>)
   // 4. Configured default agent (antigravity)
   let targetAgent = null;
@@ -200,6 +337,7 @@ export async function dispatchChannelMessage({
       userText: cmd.text,
       agent: targetAgent.id,
       agentSessionId: priorSessionId,
+      topic: activeTopic,
     });
 
     const watcherKey = `agent:${targetAgent.id}:${thread.id}`;
@@ -210,25 +348,31 @@ export async function dispatchChannelMessage({
     const controller = new AbortController();
     activeWatchers.set(watcherKey, controller);
 
-    const ackLines = priorSessionId
-      ? [
-          `✅ 已发送到原 ${targetAgent.label} 会话继续执行`,
-          `会话 ID：${priorSessionId}`,
-          '（直接延续原会话，发 /new 可重置并切回 Antigravity）',
-        ]
-      : [
-          `✅ 已转交本地 ${targetAgent.label} 执行`,
-          `工作目录：${targetAgent.cwd || config.workspaceDir || process.cwd()}`,
-          '（15 分钟内直接回复将延续同一会话；发 /new 重置并恢复默认 Antigravity）',
-        ];
-    const ackMsgKey = await replyFn(ackLines.join('\n'), { kind: 'ack', agent: targetAgent.id });
+    const badge = formatReplyBadge({ agentId: targetAgent.id, agentLabel: targetAgent.label, topic: thread.topic });
+    const ackText = compactAck
+      ? priorSessionId
+        ? `⏳ ${badge} 原会话续聊中…`
+        : `⏳ ${badge} 新建会话处理中…`
+      : priorSessionId
+        ? [
+            `✅ 已发送到原 ${targetAgent.label} 会话继续执行`,
+            `会话 ID：${priorSessionId}`,
+            '（直接延续原会话，发 /new 可重置并切回 Antigravity）',
+          ].join('\n')
+        : [
+            `✅ 已转交本地 ${targetAgent.label} 执行`,
+            `工作目录：${targetAgent.cwd || config.workspaceDir || process.cwd()}`,
+            '（15 分钟内直接回复将延续同一会话；发 /new 重置并恢复默认 Antigravity）',
+          ].join('\n');
+
+    const ackMsgKey = await replyFn(ackText, { kind: 'ack', agent: targetAgent.id, topic: thread.topic });
     sessions.linkMessage(ackMsgKey, thread.id);
 
     const completionPromise = (async () => {
       try {
         log(
           'info',
-          `[${channel}] Running local agent "${targetAgent.id}" for ${messageKey} (resume=${Boolean(priorSessionId)})`,
+          `[${channel}] Running local agent "${targetAgent.id}" for ${messageKey} (resume=${Boolean(priorSessionId)}, topic=${thread.topic || '-'})`,
         );
         const result = await runExternalAgentFn(targetAgent, {
           prompt: cmd.text,
@@ -241,17 +385,23 @@ export async function dispatchChannelMessage({
         if (nextSessionId && typeof sessions.setThreadAgentSession === 'function') {
           sessions.setThreadAgentSession(thread.id, targetAgent.id, nextSessionId);
         }
-        const replyBody = String(result?.replyText || '').trim() || `（${targetAgent.label} 执行完成，无文本输出）`;
+        const rawReplyBody = String(result?.replyText || '').trim() || `（${targetAgent.label} 执行完成，无文本输出）`;
         sessions.recordAssistantReply({
           threadId: thread.id,
           conversationId: '',
           userMessageId: messageKey,
-          assistantText: replyBody,
+          assistantText: rawReplyBody,
         });
-        const sentKey = await replyFn(replyBody, {
+        const badgedReply = withResultBadge(rawReplyBody, {
+          agentId: targetAgent.id,
+          agentLabel: targetAgent.label,
+          topic: thread.topic,
+        });
+        const sentKey = await replyFn(badgedReply, {
           kind: 'result',
           conversationId: nextSessionId,
           agent: targetAgent.id,
+          topic: thread.topic,
           generatedFiles: Array.isArray(result?.generatedFiles) ? result.generatedFiles : [],
         });
         sessions.linkMessage(sentKey, thread.id);
@@ -262,9 +412,10 @@ export async function dispatchChannelMessage({
         }
         const errMsg = err?.message || String(err);
         log('error', `[${channel}] Local agent "${targetAgent.id}" failed:`, errMsg);
-        await replyFn(`❌ 本地 ${targetAgent.label} 执行失败：\n${errMsg}`, {
+        await replyFn(`❌ ${badge} 执行失败：\n${errMsg}`, {
           kind: 'error',
           agent: targetAgent.id,
+          topic: thread.topic,
         });
       } finally {
         if (activeWatchers.get(watcherKey) === controller) {
@@ -276,6 +427,7 @@ export async function dispatchChannelMessage({
     return {
       status: 'dispatched',
       agent: targetAgent.id,
+      topic: thread.topic,
       conversationId: priorSessionId,
       usedInPlace: Boolean(priorSessionId),
       threadId: thread.id,
@@ -283,7 +435,7 @@ export async function dispatchChannelMessage({
     };
   }
 
-  // Default Antigravity path (dynamically resolves live lsAddress & csrfToken from probe file)
+  // Default Antigravity path (dynamically resolves live lsAddress, csrfToken & probe socket)
   const runtime = resolveRuntimeFn({
     lsAddress: config.lsAddress,
     csrfToken: config.csrfToken,
@@ -364,6 +516,9 @@ export async function dispatchChannelMessage({
       priorThread,
       channel,
     });
+    if (activeTopic) {
+      payload.title = `${titlePrefix}[${activeTopic}]: ${cmd.text.split(/\r?\n/)[0].slice(0, 26)}`;
+    }
     titleForMonitor = payload.title;
 
     log(
@@ -395,24 +550,31 @@ export async function dispatchChannelMessage({
     userText: cmd.text,
     agent: 'antigravity',
     agentSessionId: conversationId !== 'unknown' ? conversationId : '',
+    topic: activeTopic,
   });
 
-  const ackLines = usedInPlace
-    ? [
-        '✅ 已发送到原 Antigravity 会话继续执行',
-        `对话 ID：${conversationId}`,
-        '（直接延续原会话，发 /new 可开启新会话）',
-      ]
-    : [
-        '✅ 已转交 Antigravity 执行',
-        `对话标题：${titleForMonitor}`,
-        `对话 ID：${conversationId}`,
-        priorThread
-          ? '上下文：原会话不可用，已带历史上下文新开对话（发 /new 可开全新话题）'
-          : '上下文：全新对话（后续 15 分钟内直接回复或引用本消息都会发进同一会话）',
-      ];
+  const badge = formatReplyBadge({ agentId: 'antigravity', topic: thread.topic });
+  const shortId = conversationId ? conversationId.slice(0, 8) : 'new';
+  const ackText = compactAck
+    ? usedInPlace
+      ? `⏳ ${badge} 原会话续聊中…`
+      : `⏳ ${badge} 新建会话处理中（${shortId}）…`
+    : usedInPlace
+      ? [
+          '✅ 已发送到原 Antigravity 会话继续执行',
+          `对话 ID：${conversationId}`,
+          '（直接延续原会话，发 /new 可开启新会话）',
+        ].join('\n')
+      : [
+          '✅ 已转交 Antigravity 执行',
+          `对话标题：${titleForMonitor}`,
+          `对话 ID：${conversationId}`,
+          priorThread
+            ? '上下文：原会话不可用，已带历史上下文新开对话（发 /new 可开全新话题）'
+            : '上下文：全新对话（后续 15 分钟内直接回复或引用本消息都会发进同一会话）',
+        ].join('\n');
 
-  const ackMsgKey = await replyFn(ackLines.join('\n'), { kind: 'ack', agent: 'antigravity' });
+  const ackMsgKey = await replyFn(ackText, { kind: 'ack', agent: 'antigravity', topic: thread.topic });
   sessions.linkMessage(ackMsgKey, thread.id);
 
   if (conversationId && conversationId !== 'unknown') {
@@ -443,7 +605,16 @@ export async function dispatchChannelMessage({
         });
       },
       sendReplyFn: async (_msgKey, replyTextBody) => {
-        const sentKey = await replyFn(replyTextBody, { kind: 'result', conversationId, agent: 'antigravity' });
+        const badged = withResultBadge(replyTextBody, {
+          agentId: 'antigravity',
+          topic: thread.topic,
+        });
+        const sentKey = await replyFn(badged, {
+          kind: 'result',
+          conversationId,
+          agent: 'antigravity',
+          topic: thread.topic,
+        });
         sessions.linkMessage(sentKey, thread.id);
         return sentKey;
       },
@@ -467,5 +638,12 @@ export async function dispatchChannelMessage({
       });
   }
 
-  return { status: 'dispatched', agent: 'antigravity', conversationId, usedInPlace, threadId: thread.id };
+  return {
+    status: 'dispatched',
+    agent: 'antigravity',
+    topic: thread.topic,
+    conversationId,
+    usedInPlace,
+    threadId: thread.id,
+  };
 }

@@ -181,6 +181,24 @@ export function loadConfig({
     fileWeixin.inboxDir ||
     (workspaceDir ? path.join(workspaceDir, '.agents', 'inbox', 'weixin') : path.join(DATA_DIR, 'inbox', 'weixin'))
   ).trim();
+  const weixinDeliverablesDir = (
+    env.GATEWAY_WEIXIN_DELIVERABLES_DIR ||
+    fileWeixin.deliverablesDir ||
+    path.join(DATA_DIR, 'deliverables')
+  ).trim();
+  const longReplyRaw =
+    env.GATEWAY_WEIXIN_LONG_REPLY_THRESHOLD !== undefined
+      ? Number(env.GATEWAY_WEIXIN_LONG_REPLY_THRESHOLD)
+      : fileWeixin.longReplyThreshold !== undefined
+        ? Number(fileWeixin.longReplyThreshold)
+        : 1500;
+  const longReplyThreshold = Number.isFinite(longReplyRaw) && longReplyRaw >= 0 ? longReplyRaw : 1500;
+  const compactAckEnv = env.GATEWAY_COMPACT_ACK;
+  const compactAck = compactAckEnv !== undefined
+    ? !['0', 'false', 'no', 'off'].includes(String(compactAckEnv).trim().toLowerCase())
+    : fileConfig.compactAck !== undefined
+      ? Boolean(fileConfig.compactAck)
+      : true;
 
   const antigravityRuntimePath = (
     env.GATEWAY_ANTIGRAVITY_RUNTIME_PATH ||
@@ -210,6 +228,7 @@ export function loadConfig({
     replyScriptPath,
     stallAlertSeconds,
     sessionTimeoutMinutes,
+    compactAck,
     agents,
     telegram: {
       enabled: tgEnabled,
@@ -225,6 +244,8 @@ export function loadConfig({
       baseUrl: primaryWx.baseUrl,
       allowedUserIds: primaryWx.allowedUserIds,
       inboxDir: weixinInboxDir,
+      deliverablesDir: weixinDeliverablesDir,
+      longReplyThreshold,
       accounts: rawAccounts,
     },
     lsAddress: (env.ANTIGRAVITY_LS_ADDRESS || '').trim(),

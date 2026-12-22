@@ -5,8 +5,11 @@ import { DATA_DIR, GATEWAY_DIR } from '../config.js';
 import { MessageDeduplicator } from '../message.js';
 import { dispatchChannelMessage } from '../dispatcher.js';
 import {
+  DEFAULT_LONG_REPLY_THRESHOLD,
+  DEFAULT_WEIXIN_DELIVERABLES_DIR,
   DEFAULT_WEIXIN_INBOX_DIR,
   DEFAULT_WORKSPACE_ROOT,
+  buildWeixinSummaryAndMarkdown,
   downloadWeixinMedia,
   extractMediaDescriptors,
   extractOutboundLocalFiles,
@@ -151,6 +154,23 @@ export function extractWeixinText(msg) {
   }
 
   return { ok: true, text: joined };
+}
+
+/**
+ * Extract raw quoted text from an iLink message's `ref_msg` (for matching historical threads).
+ */
+export function extractWeixinQuotedText(msg) {
+  const items = Array.isArray(msg?.item_list) ? msg.item_list : [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object' || !item.ref_msg) continue;
+    const refText = item.ref_msg?.message_item?.text_item?.text
+      ? String(item.ref_msg.message_item.text_item.text).trim()
+      : '';
+    const refTitle = item.ref_msg?.title ? String(item.ref_msg.title).trim() : '';
+    const quote = refText || refTitle;
+    if (quote) return quote;
+  }
+  return '';
 }
 
 /**
@@ -459,6 +479,7 @@ function startWeixinAccountPoller({
     }
 
     const extracted = extractWeixinText(msg);
+    const quotedText = extractWeixinQuotedText(msg);
     const mediaDescriptors = extractMediaDescriptors(msg);
     const savedAttachments = [];
     const failedAttachments = [];
@@ -519,16 +540,38 @@ function startWeixinAccountPoller({
       messageKey,
       parentMessageKey: '',
       rootMessageKey: '',
+      quotedText,
       rawChatId: access.userId,
       rawMessageId: access.messageId,
       senderId: access.userId,
       text: composedText,
       replyFn: async (replyTextBody, options = {}) => {
+        let textToSend = replyTextBody;
+        let foldedMdPath = '';
+
+        if (options?.kind === 'result') {
+          const threshold =
+            config?.weixin?.longReplyThreshold !== undefined
+              ? config.weixin.longReplyThreshold
+              : DEFAULT_LONG_REPLY_THRESHOLD;
+          const deliverablesDir = config?.weixin?.deliverablesDir || DEFAULT_WEIXIN_DELIVERABLES_DIR;
+          const folded = buildWeixinSummaryAndMarkdown(replyTextBody, {
+            threshold,
+            outDir: deliverablesDir,
+            topic: options.topic || '',
+            agent: options.agent || '',
+          });
+          if (folded.folded) {
+            textToSend = folded.text;
+            foldedMdPath = folded.mdFilePath;
+          }
+        }
+
         const sentKey = await safeReply({
           account,
           toUserId: access.userId,
           contextToken: access.contextToken,
-          text: replyTextBody,
+          text: textToSend,
         });
 
         // Automatically upload and push local generated files/images referenced in final replies!
@@ -541,6 +584,9 @@ function startWeixinAccountPoller({
             allowedRoots,
             inboxDir: weixinInboxDir,
           });
+          if (foldedMdPath && !filesToSend.includes(foldedMdPath) && fs.existsSync(foldedMdPath)) {
+            filesToSend.unshift(foldedMdPath);
+          }
           // Also include media/files generated directly by external agents (e.g. Codex generated_images)
           if (Array.isArray(options.generatedFiles) && options.generatedFiles.length > 0) {
             for (const extraFile of options.generatedFiles) {

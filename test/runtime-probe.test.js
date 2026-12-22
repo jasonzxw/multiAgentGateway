@@ -16,8 +16,9 @@ test('antigravity-probe publishes online runtime file (chmod 600), relays /send-
   const runtimePath = path.join(tmpDir, 'antigravity-runtime.json');
   const socketPath = path.join(tmpDir, 'probe.sock');
   const seenCalls = [];
+  let probe = null;
   try {
-    const probe = startProbe({
+    probe = startProbe({
       runtimePath,
       socketPath,
       env: {
@@ -62,11 +63,13 @@ test('antigravity-probe publishes online runtime file (chmod 600), relays /send-
     assert.equal(seenCalls[0].marker, 'genuine-sidecar');
 
     probe.stop('test');
+    probe = null;
     const offline = resolveAntigravityRuntime({ runtimePath, env: {} });
     assert.equal(offline.online, false);
     assert.equal(offline.reason, 'probe_offline');
     assert.equal(fs.existsSync(socketPath), false);
   } finally {
+    if (probe) probe.stop('cleanup');
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
@@ -263,5 +266,5 @@ test('when Antigravity probe is offline, default message gives graceful tip whil
   assert.equal(r3.status, 'dispatched');
   assert.equal(r3.agent, 'codex');
   await r3.completionPromise;
-  assert.ok(replies.some((r) => r.text === 'Codex 正常回复！'));
+  assert.ok(replies.some((r) => r.text.includes('Codex 正常回复！')));
 });

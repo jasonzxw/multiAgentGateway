@@ -5,7 +5,9 @@ import { DATA_DIR, DEFAULT_WORKSPACE_DIR } from '../config.js';
 
 export const DEFAULT_CDN_BASE_URL = 'https://novac2c.cdn.weixin.qq.com/c2c';
 export const DEFAULT_WEIXIN_INBOX_DIR = path.join(DATA_DIR, 'inbox', 'weixin');
+export const DEFAULT_WEIXIN_DELIVERABLES_DIR = path.join(DATA_DIR, 'deliverables');
 export const DEFAULT_WORKSPACE_ROOT = DEFAULT_WORKSPACE_DIR;
+export const DEFAULT_LONG_REPLY_THRESHOLD = 1500;
 const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024; // 50 MB safety cap
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB iLink safe upload cap
 const MAX_AUTO_FILES_PER_REPLY = 5;
@@ -476,5 +478,88 @@ export async function uploadWeixinMedia(
     rawsize,
     filesize,
     item,
+  };
+}
+
+/**
+ * When a WeChat reply exceeds `threshold` characters, save the full Markdown content
+ * as a `.md` file deliverable and return a concise summary bubble for the chat stream.
+ */
+export function buildWeixinSummaryAndMarkdown(
+  replyText,
+  {
+    threshold = DEFAULT_LONG_REPLY_THRESHOLD,
+    outDir = DEFAULT_WEIXIN_DELIVERABLES_DIR,
+    topic = '',
+    agent = '',
+    summaryMaxChars = 560,
+    now = new Date(),
+  } = {},
+) {
+  const fullText = String(replyText || '').trim();
+  if (!fullText || !threshold || threshold <= 0 || fullText.length <= threshold) {
+    return { folded: false, text: fullText, mdFilePath: '' };
+  }
+
+  const lines = fullText.split(/\r?\n/);
+  let badgeLine = '';
+  let bodyLines = lines;
+  if (lines[0] && /^\[(?:AG|GPT|[^\]\n]{1,24})(?:\s*·\s*[^\]\n]{1,32})?\]$/.test(lines[0].trim())) {
+    badgeLine = lines[0].trim();
+    bodyLines = lines.slice(1);
+  }
+  const cleanBody = bodyLines.join('\n').trim();
+
+  // Build concise mobile-friendly excerpt (prefer non-code lines first)
+  const previewLines = [];
+  let inCodeBlock = false;
+  let charCount = 0;
+  for (const rawLine of bodyLines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith('```')) {
+      inCodeBlock = !inCodeBlock;
+      continue;
+    }
+    if (inCodeBlock || !trimmed) continue;
+    if (charCount + trimmed.length > summaryMaxChars && previewLines.length >= 3) break;
+    previewLines.push(trimmed);
+    charCount += trimmed.length + 1;
+    if (previewLines.length >= 10) break;
+  }
+
+  let excerpt = previewLines.join('\n').trim();
+  if (!excerpt) {
+    excerpt = cleanBody.slice(0, summaryMaxChars).trim();
+  }
+  if (excerpt.length > summaryMaxChars) {
+    excerpt = `${excerpt.slice(0, summaryMaxChars).trim()}…`;
+  }
+
+  const yyyy = String(now.getFullYear());
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mi = String(now.getMinutes()).padStart(2, '0');
+  const ss = String(now.getSeconds()).padStart(2, '0');
+  const rawSlug = sanitizeFilename(
+    topic || (agent === 'codex' ? 'gpt-reply' : 'reply'),
+    'reply',
+  ).slice(0, 24);
+  const targetDir = path.join(outDir, `${yyyy}${mm}${dd}`);
+  fs.mkdirSync(targetDir, { recursive: true });
+  const fileName = `${hh}${mi}${ss}-${rawSlug}.md`;
+  const mdFilePath = path.join(targetDir, fileName);
+  fs.writeFileSync(mdFilePath, `${cleanBody || fullText}\n`, 'utf8');
+
+  const summaryParts = [];
+  if (badgeLine) summaryParts.push(badgeLine);
+  summaryParts.push(excerpt);
+  summaryParts.push('');
+  summaryParts.push(`📄 完整内容（共 ${fullText.length} 字）已打包为附件「${fileName}」，请点开下方文件查看。`);
+
+  return {
+    folded: true,
+    text: summaryParts.join('\n'),
+    mdFilePath,
   };
 }

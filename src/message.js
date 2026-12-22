@@ -123,9 +123,77 @@ export function extractMessageText(message) {
 }
 
 /**
+ * Format a compact channel reply badge like `[AG]`, `[AG · 绘图bug]`, `[GPT]`, `[GPT · 调研]`.
+ */
+export function formatReplyBadge({ agentId = 'antigravity', agentLabel = '', topic = '' } = {}) {
+  const shortAgent =
+    agentId === 'antigravity'
+      ? 'AG'
+      : agentId === 'codex'
+        ? 'GPT'
+        : String(agentLabel || agentId || 'Agent').trim();
+  const cleanTopic = String(topic || '').trim();
+  return cleanTopic ? `[${shortAgent} · ${cleanTopic}]` : `[${shortAgent}]`;
+}
+
+/**
+ * Strip leading `[AG ...]` / `[GPT ...]` / `[引用消息: ...]` prefixes for clean quote matching.
+ */
+export function stripReplyBadge(text) {
+  return String(text || '')
+    .trim()
+    .replace(/^\[(?:AG|GPT|[^\]\n]{1,24})(?:\s*·\s*[^\]\n]{1,32})?\]\s*/i, '')
+    .trim();
+}
+
+/**
+ * Build a concise, mobile-friendly command directory for `/order` / `/help`.
+ */
+export function formatCommandsHelpText(agentRegistry = null) {
+  const extraAgents = Object.values(agentRegistry?.providers || {})
+    .filter((a) => a.enabled && a.id !== 'antigravity' && a.id !== 'codex')
+    .map((a) => `/${a.id}（${a.label}）`);
+
+  const lines = [
+    '📋 当前支持的快捷指令（微信 / 飞书 / TG 通用）',
+    '',
+    '【话题管理（解决单窗串台）】',
+    '- /t <话题名> [任务] ：创建或切回指定名称的独立话题（支持语音续聊）',
+    '- /t <编号> [任务] ：按 /ls 编号秒切回历史话题',
+    '- /ls 或 /topics ：查看最近活跃话题列表（含编号与绑定 Agent）',
+    '- /new 或 /reset ：清空当前上下文并恢复默认 Agent（Antigravity）',
+    '- 微信长按「引用」历史回复 ：自动跳回对应旧会话续聊',
+    '',
+    '【本地 Agent 路由】',
+    '- 直接发消息/语音 ：默认走当前会话 Agent（未切换时为 Antigravity）',
+    '- /gpt <任务> 或 /codex <任务> ：路由给本地 ChatGPT / Codex',
+    '- /use <agent> ：将当前窗口默认切换为指定 Agent（如 /use gpt、/use antigravity）',
+    '- /agent <名称> <任务> ：单次指定任意已配置的本地 Agent',
+    '- /agents ：查看所有可用本地 Agent、状态与触发别名',
+  ];
+
+  if (extraAgents.length > 0) {
+    lines.push(`- 已扩展自定义 Agent：${extraAgents.join('、')}`);
+  }
+
+  lines.push(
+    '',
+    '【状态与帮助】',
+    '- /status ：查看网关 PID、运行时长、Antigravity 探针与各 Agent 在线状态',
+    '- /order 或 /help ：查看本指令清单',
+  );
+
+  return lines.join('\n');
+}
+
+/**
  * Parse bridge slash commands at the start of text:
  * - /new, /reset, /新对话, 新对话 (+ optional prompt) -> forceNew
+ * - /order, /help, /commands, /指令 -> list_commands
+ * - /ls, /topics, /话题 -> list_topics
+ * - /t <nameOrIdx> [prompt], /topic <nameOrIdx> [prompt] -> topic
  * - /agents (or bare /agent) -> list_agents
+ * - /status -> status
  * - /use <agent> or /switch <agent> -> use_agent
  * - /agent <name> <prompt> -> message routed to <name>
  * - /<agentAlias> [prompt] (when alias exists in agentRegistry) -> message routed to agent (or use_agent if no prompt)
@@ -140,6 +208,49 @@ export function parseUserCommand(rawText, agentRegistry = null) {
       forceNew: true,
       agent: '',
       text: String(newMatch[2] || '').trim(),
+    };
+  }
+
+  if (/^\/(?:order|help|commands|指令)$/i.test(trimmed)) {
+    return {
+      action: 'list_commands',
+      forceNew: false,
+      agent: '',
+      text: '',
+    };
+  }
+
+  if (/^\/(?:ls|topics|topic|t|话题)$/i.test(trimmed)) {
+    return {
+      action: 'list_topics',
+      forceNew: false,
+      agent: '',
+      text: '',
+    };
+  }
+
+  const topicMatch = trimmed.match(/^\/(?:t|topic|话题)\s+([^\s]+)(?:\s+([\s\S]*))?$/i);
+  if (topicMatch) {
+    const topic = String(topicMatch[1] || '').trim();
+    const trailingRaw = String(topicMatch[2] || '').trim();
+    let nestedAgent = '';
+    let nestedRawAgent = '';
+    let finalText = trailingRaw;
+    if (trailingRaw && agentRegistry?.aliasToId) {
+      const inner = parseUserCommand(trailingRaw, agentRegistry);
+      if (inner.action === 'message' && inner.agent) {
+        nestedAgent = inner.agent;
+        nestedRawAgent = inner.rawAgent || inner.agent;
+        finalText = inner.text;
+      }
+    }
+    return {
+      action: 'topic',
+      forceNew: false,
+      topic,
+      agent: nestedAgent,
+      rawAgent: nestedRawAgent,
+      text: finalText,
     };
   }
 
