@@ -9,7 +9,11 @@ import { ChatSerialQueue, ChatMessageCoalescer } from '../src/chat-queue.js';
 import { pruneOldFiles, rotateLogIfOversized, runHousekeepingOnce } from '../src/housekeeping.js';
 import { createCrossChannelNotifier } from '../src/notifier.js';
 import { extractPendingActivityHint } from '../src/monitor.js';
-import { extractFeishuMediaDescriptor, downloadFeishuMedia } from '../src/channels/feishu.js';
+import {
+  extractFeishuMediaDescriptor,
+  extractFeishuMediaDescriptors,
+  downloadFeishuMedia,
+} from '../src/channels/feishu.js';
 import {
   extractTelegramMediaDescriptor,
   downloadTelegramMedia,
@@ -256,6 +260,25 @@ test('Feishu media descriptor and downloadFeishuMedia save inbound image/file', 
     });
     assert.equal(fileDesc.kind, 'file');
     assert.equal(fileDesc.fileName, 'prd.pdf');
+
+    const postDescs = extractFeishuMediaDescriptors({
+      message_type: 'post',
+      content: JSON.stringify({
+        zh_cn: {
+          title: '',
+          content: [
+            [
+              { tag: 'img', image_key: 'img_v3_post_1' },
+              { tag: 'text', text: '图片里都有什么？' },
+            ],
+            [{ tag: 'img', image_key: 'img_v3_post_2' }],
+          ],
+        },
+      }),
+    });
+    assert.equal(postDescs.length, 2);
+    assert.equal(postDescs[0].fileKey, 'img_v3_post_1');
+    assert.equal(postDescs[1].fileKey, 'img_v3_post_2');
 
     const mockClient = {
       im: {

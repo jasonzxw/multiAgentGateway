@@ -27,43 +27,84 @@ export function isFeishuConfigured(config) {
 }
 
 /**
- * Inspect a Feishu message payload for inbound `image` or `file` attachments.
+ * Inspect a Feishu message payload for all inbound `image`, `file`, or `post` rich-text embedded `img` attachments.
  */
-export function extractFeishuMediaDescriptor(message) {
+export function extractFeishuMediaDescriptors(message) {
   const messageType = String(message?.message_type || '').trim();
   const rawContent = String(message?.content || '').trim();
-  if (!rawContent) return null;
+  if (!rawContent) return [];
 
   let parsed = null;
   try {
     parsed = JSON.parse(rawContent);
   } catch {
-    return null;
+    return [];
   }
 
   if (messageType === 'image' && parsed?.image_key) {
-    return {
-      kind: 'image',
-      resourceType: 'image',
-      label: '图片',
-      fileKey: String(parsed.image_key).trim(),
-      fileName: 'image.png',
-      defaultExt: '.png',
-    };
+    return [
+      {
+        kind: 'image',
+        resourceType: 'image',
+        label: '图片',
+        fileKey: String(parsed.image_key).trim(),
+        fileName: 'image.png',
+        defaultExt: '.png',
+      },
+    ];
   }
 
   if (messageType === 'file' && parsed?.file_key) {
-    return {
-      kind: 'file',
-      resourceType: 'file',
-      label: '文件',
-      fileKey: String(parsed.file_key).trim(),
-      fileName: String(parsed.file_name || 'file.bin').trim(),
-      defaultExt: '.bin',
-    };
+    return [
+      {
+        kind: 'file',
+        resourceType: 'file',
+        label: '文件',
+        fileKey: String(parsed.file_key).trim(),
+        fileName: String(parsed.file_name || 'file.bin').trim(),
+        defaultExt: '.bin',
+      },
+    ];
   }
 
-  return null;
+  if (messageType === 'post') {
+    const localeBody = parsed?.zh_cn || parsed?.en_us || parsed;
+    const paragraphs = Array.isArray(localeBody?.content) ? localeBody.content : [];
+    const found = [];
+    const seenKeys = new Set();
+    let idx = 1;
+    for (const paragraph of paragraphs) {
+      if (!Array.isArray(paragraph)) continue;
+      for (const node of paragraph) {
+        if (!node || typeof node !== 'object') continue;
+        if (node.tag === 'img' && node.image_key) {
+          const key = String(node.image_key).trim();
+          if (key && !seenKeys.has(key)) {
+            seenKeys.add(key);
+            found.push({
+              kind: 'image',
+              resourceType: 'image',
+              label: '图片',
+              fileKey: key,
+              fileName: `post-image-${idx}.png`,
+              defaultExt: '.png',
+            });
+            idx += 1;
+          }
+        }
+      }
+    }
+    return found;
+  }
+
+  return [];
+}
+
+/**
+ * Inspect a Feishu message payload for the first inbound `image` or `file` attachment.
+ */
+export function extractFeishuMediaDescriptor(message) {
+  return extractFeishuMediaDescriptors(message)[0] || null;
 }
 
 async function readResourceStreamToBuffer(res) {
@@ -237,9 +278,10 @@ export function startFeishuChannel({
       return;
     }
 
-    let finalText = '';
-    const mediaDesc = extractFeishuMediaDescriptor(event.message);
-    if (mediaDesc) {
+    const mediaDescs = extractFeishuMediaDescriptors(event.message);
+    const savedAttachments = [];
+    const failedAttachments = [];
+    for (const mediaDesc of mediaDescs) {
       try {
         const saved = await downloadFeishuMedia({
           client,
@@ -247,26 +289,54 @@ export function startFeishuChannel({
           descriptor: mediaDesc,
           inboxDir: config.feishuInboxDir,
         });
+        savedAttachments.push(saved);
         log('info', `[feishu] Saved ${saved.label} "${saved.originalName}" (${saved.sizeLabel}) -> ${saved.savedPath}`);
-        finalText = [
-          '【用户通过飞书发送了以下本地附件（已自动下载，请直接使用 read_file 或对应 Skill 读取处理）】',
-          `- [${saved.label}] ${saved.originalName} (${saved.sizeLabel}) -> ${saved.savedPath}`,
-        ].join('\n');
       } catch (err) {
-        log('error', `[feishu] Failed to download ${mediaDesc.label}:`, err?.message || String(err));
-        await replyFeishuText(client, access.messageId, `❌ 飞书${mediaDesc.label}下载失败：${err?.message || err}`, log);
-        return;
+        const reason = `${mediaDesc.label}(${mediaDesc.fileName}): ${err?.message || err}`;
+        failedAttachments.push(reason);
+        log('error', `[feishu] Failed to download ${reason}`);
       }
-    } else {
-      const extracted = extractMessageText(event.message);
-      if (!extracted.ok) {
-        await replyFeishuText(client, access.messageId, `⚠️ ${extracted.reason}`, log);
-        return;
-      }
-      finalText = extracted.text;
     }
 
+    const extracted =
+      event?.message?.message_type === 'image' || event?.message?.message_type === 'file'
+        ? { ok: false, text: '', reason: '' }
+        : extractMessageText(event.message);
+
+    const textBlocks = [];
+    if (extracted.ok && extracted.text) {
+      textBlocks.push(extracted.text);
+    }
+    if (savedAttachments.length > 0) {
+      const lines = [
+        '【用户通过飞书发送了以下本地附件（已自动下载，请直接使用 read_file 或对应 Skill 读取处理）】',
+        ...savedAttachments.map(
+          (saved) => `- [${saved.label}] ${saved.originalName} (${saved.sizeLabel}) -> ${saved.savedPath}`,
+        ),
+      ];
+      if (!extracted.ok || !extracted.text) {
+        lines.push('（用户暂未附加文字说明：请先查看该文件内容/截图并简要总结，或结合当前会话上下文继续处理。）');
+      }
+      textBlocks.push(lines.join('\n'));
+    }
+    if (failedAttachments.length > 0) {
+      if (textBlocks.length === 0) {
+        await replyFeishuText(
+          client,
+          access.messageId,
+          `❌ 飞书附件下载失败（请确认飞书应用已开通 im:resource / 获取消息资源权限）：\n${failedAttachments.join('\n')}`,
+          log,
+        );
+        return;
+      }
+      textBlocks.push(`【以下飞书附件下载失败】\n${failedAttachments.map((r) => `- ${r}`).join('\n')}`);
+    }
+
+    const finalText = textBlocks.join('\n\n').trim();
     if (!finalText) {
+      if (!extracted.ok && extracted.reason) {
+        await replyFeishuText(client, access.messageId, `⚠️ ${extracted.reason}`, log);
+      }
       return;
     }
 
