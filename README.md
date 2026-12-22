@@ -254,7 +254,7 @@ npm run status
 ## 七、文件与图片收发说明
 
 ### 1. 给 Agent 发文件 / 截图（目前微信渠道支持）
-- 发给微信助手的文件与图片会自动解密保存到 `data/inbox/weixin/`，并把本地路径注入提示词。
+- 发给微信助手的文件与图片会自动解密保存到 `<workspaceDir>/.agents/inbox/weixin/`（位于工作区内部，Antigravity 与 Codex 均可在沙箱内直接零弹窗读取），并把本地路径注入提示词。
 - **支持的文件类型**：图片（`.png/.jpg/.jpeg/.webp/.gif`）、文档（`.pdf/.docx/.xlsx/.pptx/.md/.txt/.csv`）、代码与数据（`.json/.yaml/.js/.ts/.py/.log` 等，单文件上限 50 MB）。
 - **给 Antigravity 发文件**：直接把文件/截图发给微信助手即可。
 - **给 ChatGPT / Codex 发文件或截图**：

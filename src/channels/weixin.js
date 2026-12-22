@@ -463,10 +463,11 @@ function startWeixinAccountPoller({
     const savedAttachments = [];
     const failedAttachments = [];
 
+    const weixinInboxDir = config?.weixin?.inboxDir || DEFAULT_WEIXIN_INBOX_DIR;
     for (const desc of mediaDescriptors) {
       try {
         const saved = await downloadWeixinMedia(desc, {
-          inboxDir: DEFAULT_WEIXIN_INBOX_DIR,
+          inboxDir: weixinInboxDir,
           fetchImpl,
         });
         savedAttachments.push(saved);
@@ -538,7 +539,7 @@ function startWeixinAccountPoller({
           }
           const filesToSend = extractOutboundLocalFiles(replyTextBody, {
             allowedRoots,
-            inboxDir: DEFAULT_WEIXIN_INBOX_DIR,
+            inboxDir: weixinInboxDir,
           });
           // Also include media/files generated directly by external agents (e.g. Codex generated_images)
           if (Array.isArray(options.generatedFiles) && options.generatedFiles.length > 0) {

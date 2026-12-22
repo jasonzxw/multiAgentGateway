@@ -176,6 +176,12 @@ export function loadConfig({
     allowedUserIds: [],
   };
 
+  const weixinInboxDir = (
+    env.GATEWAY_WEIXIN_INBOX_DIR ||
+    fileWeixin.inboxDir ||
+    (workspaceDir ? path.join(workspaceDir, '.agents', 'inbox', 'weixin') : path.join(DATA_DIR, 'inbox', 'weixin'))
+  ).trim();
+
   const antigravityRuntimePath = (
     env.GATEWAY_ANTIGRAVITY_RUNTIME_PATH ||
     fileConfig.antigravityRuntimePath ||
@@ -218,6 +224,7 @@ export function loadConfig({
       botId: primaryWx.botId,
       baseUrl: primaryWx.baseUrl,
       allowedUserIds: primaryWx.allowedUserIds,
+      inboxDir: weixinInboxDir,
       accounts: rawAccounts,
     },
     lsAddress: (env.ANTIGRAVITY_LS_ADDRESS || '').trim(),
