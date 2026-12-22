@@ -1,0 +1,254 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { buildAgentRegistry } from './agents.js';
+import { DEFAULT_ANTIGRAVITY_RUNTIME_PATH } from './runtime.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const GATEWAY_DIR = path.resolve(__dirname, '..');
+export const BRIDGE_DIR = GATEWAY_DIR; // Backward-compatible export alias
+export const DATA_DIR = path.join(GATEWAY_DIR, 'data');
+export const DEFAULT_CONFIG_PATH = path.join(GATEWAY_DIR, 'gateway.local.json');
+export const DEFAULT_WORKSPACE_DIR = process.cwd();
+export const DEFAULT_PROJECT_ID = '';
+
+/**
+ * Parse comma-separated or array ID list into a normalized string array.
+ */
+export function normalizeOpenIds(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => String(item).trim()).filter(Boolean);
+  }
+  if (typeof value === 'string') {
+    return value
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+/**
+ * Load standalone gateway config from gateway.local.json with environment variable overrides.
+ */
+export function loadConfig({
+  configPath = process.env.GATEWAY_CONFIG_PATH || process.env.FEISHU_CONFIG_PATH || DEFAULT_CONFIG_PATH,
+  env = process.env,
+} = {}) {
+  let fileConfig = {};
+  if (fs.existsSync(configPath)) {
+    const raw = fs.readFileSync(configPath, 'utf8');
+    fileConfig = JSON.parse(raw);
+  }
+
+  const appId = (env.FEISHU_APP_ID || fileConfig.appId || '').trim();
+  const appSecret = (env.FEISHU_APP_SECRET || fileConfig.appSecret || '').trim();
+  const domain = (env.FEISHU_DOMAIN || fileConfig.domain || 'feishu').trim().toLowerCase();
+  const allowedOpenIds = env.FEISHU_ALLOWED_OPEN_IDS
+    ? normalizeOpenIds(env.FEISHU_ALLOWED_OPEN_IDS)
+    : normalizeOpenIds(fileConfig.allowedOpenIds);
+  const projectId = (
+    env.FEISHU_PROJECT_ID ||
+    fileConfig.projectId ||
+    env.ANTIGRAVITY_PROJECT_ID ||
+    DEFAULT_PROJECT_ID
+  ).trim();
+  const model = (env.FEISHU_MODEL || fileConfig.model || 'flash').trim();
+  const workspaceDir = (
+    env.GATEWAY_WORKSPACE_DIR ||
+    env.BRIDGE_WORKSPACE_DIR ||
+    fileConfig.workspaceDir ||
+    DEFAULT_WORKSPACE_DIR
+  ).trim();
+  const candidateReplyScript = path.join(workspaceDir, '.agents/skills/feishu-reply/scripts/reply.mjs');
+  const defaultReplyScript = fs.existsSync(candidateReplyScript) ? candidateReplyScript : '';
+  const replyScriptPath = (
+    env.FEISHU_REPLY_SCRIPT_PATH ||
+    fileConfig.replyScriptPath ||
+    defaultReplyScript
+  ).trim();
+  const stallAlertSecondsRaw = Number(
+    env.FEISHU_STALL_ALERT_SECONDS || fileConfig.stallAlertSeconds || 60,
+  );
+  const stallAlertSeconds =
+    Number.isFinite(stallAlertSecondsRaw) && stallAlertSecondsRaw >= 10
+      ? stallAlertSecondsRaw
+      : 60;
+  const sessionTimeoutMinutesRaw = Number(
+    env.FEISHU_SESSION_TIMEOUT_MINUTES || fileConfig.sessionTimeoutMinutes || 15,
+  );
+  const sessionTimeoutMinutes =
+    Number.isFinite(sessionTimeoutMinutesRaw) && sessionTimeoutMinutesRaw >= 1
+      ? sessionTimeoutMinutesRaw
+      : 15;
+
+  const fileTelegram = fileConfig.telegram && typeof fileConfig.telegram === 'object'
+    ? fileConfig.telegram
+    : {};
+  const tgToken = (env.TELEGRAM_BOT_TOKEN || fileTelegram.botToken || '').trim();
+  const tgEnabledEnv = env.TELEGRAM_ENABLED;
+  const tgEnabled = tgEnabledEnv !== undefined
+    ? ['1', 'true', 'yes', 'on'].includes(String(tgEnabledEnv).trim().toLowerCase())
+    : fileTelegram.enabled !== undefined
+      ? Boolean(fileTelegram.enabled)
+      : Boolean(tgToken);
+  const tgAllowedUserIds = env.TELEGRAM_ALLOWED_USER_IDS
+    ? normalizeOpenIds(env.TELEGRAM_ALLOWED_USER_IDS)
+    : normalizeOpenIds(fileTelegram.allowedUserIds);
+  const tgApiBaseUrl = (
+    env.TELEGRAM_API_BASE_URL ||
+    fileTelegram.apiBaseUrl ||
+    'https://api.telegram.org'
+  ).trim().replace(/\/+$/, '');
+  const tgPollTimeoutRaw = Number(
+    env.TELEGRAM_POLL_TIMEOUT_SECONDS || fileTelegram.pollTimeoutSeconds || 25,
+  );
+  const tgPollTimeoutSeconds =
+    Number.isFinite(tgPollTimeoutRaw) && tgPollTimeoutRaw >= 5 && tgPollTimeoutRaw <= 50
+      ? tgPollTimeoutRaw
+      : 25;
+
+  const fileWeixin = fileConfig.weixin && typeof fileConfig.weixin === 'object'
+    ? fileConfig.weixin
+    : {};
+  const wxEnabledEnv = env.WEIXIN_ENABLED;
+  const defaultWxBaseUrl = (
+    env.WEIXIN_API_BASE_URL ||
+    fileWeixin.baseUrl ||
+    'https://ilinkai.weixin.qq.com'
+  ).trim().replace(/\/+$/, '');
+
+  const rawAccounts = [];
+  if (Array.isArray(fileWeixin.accounts)) {
+    for (let i = 0; i < fileWeixin.accounts.length; i += 1) {
+      const item = fileWeixin.accounts[i];
+      if (!item || typeof item !== 'object') continue;
+      const botToken = String(item.botToken || '').trim();
+      const botId = String(item.botId || '').trim();
+      const name = String(item.name || botId || `account-${i + 1}`).trim();
+      const id = String(item.id || botId || name).trim();
+      rawAccounts.push({
+        id,
+        name,
+        enabled: item.enabled !== undefined ? Boolean(item.enabled) : Boolean(botToken),
+        botToken,
+        botId,
+        baseUrl: String(item.baseUrl || defaultWxBaseUrl).trim().replace(/\/+$/, ''),
+        allowedUserIds: normalizeOpenIds(item.allowedUserIds),
+      });
+    }
+  }
+
+  const legacyWxToken = (env.WEIXIN_BOT_TOKEN || fileWeixin.botToken || '').trim();
+  const legacyWxBotId = (env.WEIXIN_BOT_ID || fileWeixin.botId || '').trim();
+  const legacyWxAllowed = env.WEIXIN_ALLOWED_USER_IDS
+    ? normalizeOpenIds(env.WEIXIN_ALLOWED_USER_IDS)
+    : normalizeOpenIds(fileWeixin.allowedUserIds);
+
+  if (legacyWxToken) {
+    const alreadyPresent = rawAccounts.some(
+      (acc) => (legacyWxBotId && acc.botId === legacyWxBotId) || acc.botToken === legacyWxToken,
+    );
+    if (!alreadyPresent) {
+      rawAccounts.unshift({
+        id: legacyWxBotId || 'default',
+        name: String(fileWeixin.name || 'default').trim(),
+        enabled: true,
+        botToken: legacyWxToken,
+        botId: legacyWxBotId,
+        baseUrl: defaultWxBaseUrl,
+        allowedUserIds: legacyWxAllowed,
+      });
+    }
+  }
+
+  const hasAnyWxToken = rawAccounts.some((acc) => acc.enabled && Boolean(acc.botToken));
+  const wxEnabled = wxEnabledEnv !== undefined
+    ? ['1', 'true', 'yes', 'on'].includes(String(wxEnabledEnv).trim().toLowerCase())
+    : fileWeixin.enabled !== undefined
+      ? Boolean(fileWeixin.enabled)
+      : hasAnyWxToken;
+
+  const primaryWx = rawAccounts.find((acc) => acc.enabled && acc.botToken) || rawAccounts[0] || {
+    botToken: '',
+    botId: '',
+    baseUrl: defaultWxBaseUrl,
+    allowedUserIds: [],
+  };
+
+  const antigravityRuntimePath = (
+    env.GATEWAY_ANTIGRAVITY_RUNTIME_PATH ||
+    fileConfig.antigravityRuntimePath ||
+    DEFAULT_ANTIGRAVITY_RUNTIME_PATH
+  ).trim();
+
+  const rawAgents = fileConfig.agents && typeof fileConfig.agents === 'object'
+    ? { ...fileConfig.agents }
+    : {};
+  if (env.GATEWAY_DEFAULT_AGENT || env.BRIDGE_DEFAULT_AGENT) {
+    rawAgents.defaultAgent = (env.GATEWAY_DEFAULT_AGENT || env.BRIDGE_DEFAULT_AGENT).trim();
+  }
+  const agents = buildAgentRegistry(rawAgents, { workspaceDir });
+
+  return {
+    configPath,
+    dataDir: DATA_DIR,
+    workspaceDir,
+    antigravityRuntimePath,
+    appId,
+    appSecret,
+    domain: domain === 'lark' ? 'lark' : 'feishu',
+    allowedOpenIds,
+    projectId,
+    model,
+    replyScriptPath,
+    stallAlertSeconds,
+    sessionTimeoutMinutes,
+    agents,
+    telegram: {
+      enabled: tgEnabled,
+      botToken: tgToken,
+      allowedUserIds: tgAllowedUserIds,
+      apiBaseUrl: tgApiBaseUrl,
+      pollTimeoutSeconds: tgPollTimeoutSeconds,
+    },
+    weixin: {
+      enabled: wxEnabled,
+      botToken: primaryWx.botToken,
+      botId: primaryWx.botId,
+      baseUrl: primaryWx.baseUrl,
+      allowedUserIds: primaryWx.allowedUserIds,
+      accounts: rawAccounts,
+    },
+    lsAddress: (env.ANTIGRAVITY_LS_ADDRESS || '').trim(),
+    csrfToken: (env.ANTIGRAVITY_CSRF_TOKEN || '').trim(),
+  };
+}
+
+/**
+ * Create a cached config loader that hot-reloads when the local JSON file changes.
+ */
+export function createConfigReloader(options = {}) {
+  const configPath =
+    options.configPath ||
+    process.env.GATEWAY_CONFIG_PATH ||
+    process.env.FEISHU_CONFIG_PATH ||
+    DEFAULT_CONFIG_PATH;
+  let lastMtimeMs = -1;
+  let cached = null;
+
+  return function getConfig() {
+    let currentMtimeMs = 0;
+    try {
+      currentMtimeMs = fs.statSync(configPath).mtimeMs;
+    } catch {
+      currentMtimeMs = 0;
+    }
+
+    if (!cached || currentMtimeMs !== lastMtimeMs) {
+      cached = loadConfig({ ...options, configPath });
+      lastMtimeMs = currentMtimeMs;
+    }
+    return cached;
+  };
+}

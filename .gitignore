@@ -1,0 +1,6 @@
+node_modules/
+gateway.local.json
+data/
+logs/
+*.log
+.DS_Store

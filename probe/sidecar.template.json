@@ -1,0 +1,9 @@
+{
+  "display_name": "Antigravity Gateway Probe",
+  "description": "极薄探针：仅向 ~/.multi-agent-gateway/antigravity-runtime.json 同步 Antigravity 动态连接信息，由独立网关服务读取",
+  "command": "__NODE_BIN__",
+  "args": [
+    "__GATEWAY_DIR__/probe/antigravity-probe.mjs"
+  ],
+  "restart_policy": "on-failure"
+}

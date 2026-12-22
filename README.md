@@ -1,2 +1,333 @@
-# multiAgentGateway
-多agent网关
+# Multi-Agent Gateway 使用文档
+
+> 独立的个人多渠道 × 多本地 AI Agent 常驻网关：支持通过 **飞书 / 微信（多账号 + 双向文件与图片）/ Telegram** 随时远程指挥本机的 **Antigravity（默认）**、**ChatGPT / Codex** 以及任意扩展的 **本地 CLI / OpenAI 兼容 HTTP Agent**。
+
+---
+
+## 目录
+
+- [一、架构与设计原理](#一架构与设计原理)
+- [二、目录结构](#二目录结构)
+- [三、快速开始与配置说明](#三快速开始与配置说明)
+- [四、多渠道接入指南（飞书 / 微信 / Telegram）](#四多渠道接入指南飞书--微信--telegram)
+- [五、多 Agent 配置与扩展](#五多-agent-配置与扩展)
+- [六、日常聊天指令速查](#六日常聊天指令速查)
+- [七、文件与图片收发说明](#七文件与图片收发说明)
+- [八、服务运维、热重载与切换回滚](#八服务运维热重载与切换回滚)
+- [九、常见问题排查（FAQ）](#九常见问题排查faq)
+- [十、安全与隐私须知](#十安全与隐私须知)
+
+---
+
+## 一、架构与设计原理
+
+本网关采用 **「独立常驻服务 + 极薄 Antigravity 探针」** 架构，将聊天渠道与多 Agent 路由彻底解耦出 Antigravity 客户端：
+
+```mermaid
+flowchart LR
+    U["飞书 / 微信(多账号) / Telegram"] <--> GW["Multi-Agent Gateway<br/>(macOS launchd 独立常驻进程)"]
+    GW -->|"默认路由 (动态读探针)"| AG["Antigravity 客户端<br/>(原会话续聊 + 审批卡住提醒)"]
+    GW -->|"/gpt /codex (常驻 app-server)"| CDX["ChatGPT / Codex CLI<br/>(桌面端侧边栏可见 + 生图回传)"]
+    GW -->|"/agent <自定义>"| EXT["其他本地 CLI / OpenAI HTTP Agent"]
+    PROBE["Antigravity 极薄 Sidecar 探针<br/>(antigravity-probe.mjs)"] -.->|"每 15s 同步 LS/CSRF (chmod 600)"| RT["~/.multi-agent-gateway/<br/>antigravity-runtime.json"]
+    RT -.->|"按需热读取"| GW
+```
+
+### 核心优势
+1. **改代码零重启 Antigravity**：网关作为独立 `launchd` 服务运行，改完网关代码只需 1 秒重启网关（或开发模式 `npm run dev` 热重载），无需重启 Antigravity 客户端。
+2. **Antigravity 离线也能干活**：哪怕关闭 Antigravity 客户端，微信 / 飞书 / Telegram 依然 24 小时在线，可随时使用 `/gpt`、`/codex` 或其他本地 Agent；再次打开 Antigravity 时探针自动上线，网关无缝恢复。
+3. **默认保持 Antigravity 全部体验**：不加前缀默认发给 `antigravity`，支持客户端实时观看过程、原会话续聊、卡住审批 60 秒主动提醒、异步后台任务回传与微信文件自动回传。
+4. **Codex 深度集成**：通过官方 `codex app-server --listen stdio://` 常驻协议连接本地 `ChatGPT.app` 内置的 `codex-cli`，会话原生带 `source: "vscode"`，**直接在 Codex 桌面端 `project` 侧边栏可见**，多轮对话原线程续聊不撞锁，且支持微信图片输入（`localImage`）与生成图片自动回传微信。
+
+---
+
+## 二、目录结构
+
+```text
+multiAgentGateway/
+├── README.md                                    # 本使用文档
+├── package.json                                 # 依赖与 npm 脚本
+├── config.example.json                          # 网关配置模板（无敏感信息）
+├── gateway.local.json                           # 本机真实私有配置（chmod 600，已 gitignore）
+├── probe/
+│   ├── antigravity-probe.mjs                    # 极薄 Antigravity Sidecar 探针（零依赖）
+│   └── sidecar.template.json                    # Antigravity Sidecar 注册模板
+├── launchd/
+│   └── com.local.multi-agent-gateway.plist.template # macOS 开机自启 + 崩溃自动拉起模板
+├── scripts/
+│   ├── status.mjs                               # 查看配置、渠道、Agent 与探针状态
+│   ├── cutover.sh                               # 从旧 .agents/feishu-bridge 一键切换脚本
+│   └── rollback.sh                              # 一键回滚到旧版 Sidecar 脚本
+├── src/
+│   ├── index.js                                 # 独立网关主入口
+│   ├── config.js                                # 配置加载与文件变更热重载
+│   ├── runtime.js                               # Antigravity 探针运行态解析（校验 PID 与心跳）
+│   ├── antigravity.js                           # Antigravity HTTP Connect 与 agentapi 封装
+│   ├── agents.js                                # 多 Agent 注册表、常驻 Codex 客户端、CLI/HTTP 执行器
+│   ├── dispatcher.js                            # 渠道无关核心路由分发器
+│   ├── message.js                               # 斜杠指令解析与消息构造
+│   ├── monitor.js                               # Antigravity 异步轮询监控与审批卡住告警
+│   ├── session.js                               # 多轮会话持久化（data/sessions.json）
+│   ├── login-weixin.mjs                         # 微信多账号交互式扫码登录工具
+│   └── channels/
+│       ├── feishu.js                            # 飞书 WebSocket 长连接适配器
+│       ├── telegram.js                          # Telegram Long Polling 适配器
+│       ├── weixin.js                            # 微信 iLink 多账号长轮询适配器
+│       └── weixin-media.js                      # 微信 AES-128-ECB 附件加解密与 CDN 收发
+├── data/                                        # 本机运行态数据（sessions / 游标 / 附件，已 gitignore）
+├── logs/                                        # 网关标准输出与错误日志（已 gitignore）
+└── test/                                        # 46 项自动化单元测试
+```
+
+---
+
+## 三、快速开始与配置说明
+
+### 前置环境
+- **macOS** + **Node.js 22+**
+- 至少启用一个聊天渠道（飞书 / 微信 / Telegram）
+- 可选：本机安装 `Antigravity.app` 和/或 `ChatGPT.app`（内置 `codex-cli`）
+
+### 安装依赖与基础验证
+```bash
+cd <GATEWAY_DIR>
+
+# 1. 安装依赖（如首次克隆）
+npm install
+
+# 2. 跑全量单元测试（46 项）
+npm test
+
+# 3. 查看当前配置与探针状态
+npm run status
+```
+
+### 核心配置文件：`gateway.local.json`
+由 `config.example.json` 复制生成（权限 `600`），**支持热重载**（修改白名单、渠道或 Agent 配置保存后自动生效，无需重启）：
+
+| 字段 | 说明 | 默认值 |
+| :--- | :--- | :--- |
+| `workspaceDir` | Agent 默认工作目录（也是 Codex 桌面端对应项目目录与微信文件回传白名单目录） | 当前工作目录 |
+| `appId` / `appSecret` | 飞书企业自建应用凭据 | `""` |
+| `domain` | `feishu`（国内飞书）或 `lark`（国际版） | `"feishu"` |
+| `allowedOpenIds` | 飞书私聊白名单（**空数组时默认拒绝所有人并回传你的 `open_id`**） | `[]` |
+| `projectId` / `model` | Antigravity 默认工作区 ID 与模型 | `flash` |
+| `stallAlertSeconds` | Antigravity 等待客户端审批超过该秒数时主动发提醒 | `60` |
+| `sessionTimeoutMinutes` | 同一会话自动续聊超时时间（分钟） | `15` |
+| `antigravityRuntimePath` | 探针状态文件路径 | `~/.multi-agent-gateway/antigravity-runtime.json` |
+| `agents` | 默认 Agent 及各本地 Agent 扩展配置 | 默认 `antigravity` + `codex` |
+| `telegram` | Telegram Bot Token 与 `allowedUserIds` 白名单 | 默认关闭 |
+| `weixin` | 微信多账号 `accounts` 列表与各账号白名单 | 默认关闭 |
+
+### 环境变量覆盖（可选）
+所有核心配置均可通过环境变量临时覆盖：`GATEWAY_CONFIG_PATH`、`GATEWAY_WORKSPACE_DIR`、`GATEWAY_DEFAULT_AGENT`、`GATEWAY_ANTIGRAVITY_RUNTIME_PATH`、`FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`TELEGRAM_BOT_TOKEN`、`WEIXIN_ENABLED` 等。
+
+---
+
+## 四、多渠道接入指南（飞书 / 微信 / Telegram）
+
+> **安全策略（全渠道默认 Fail-Closed）**：三个渠道均**仅允许私聊**且强制校验发送者白名单。白名单为空时会拒绝执行并把你的发送者 ID 回传给你，将其填入 `gateway.local.json` 保存即可立即生效。
+
+### 1. 飞书（WebSocket 长连接，无需公网域名）
+1. 在 [飞书开放平台](https://open.feishu.cn) 创建企业自建应用 → 开启 **机器人** 能力；
+2. 权限管理开通：`im:message`、`im:message.p2p_msg:readonly`、`im:message:send_as_bot`；
+3. 事件与回调 → 订阅方式选 **使用长连接接收事件/回调** → 添加事件 `im.message.receive_v1` → 发布版本；
+4. 将 `appId`、`appSecret` 填入 `gateway.local.json`，给机器人发一句话获取你的 `open_id` 并填入 `allowedOpenIds`。
+
+### 2. 个人微信（iLink 官方长轮询，支持多账号）
+1. 运行内置扫码登录工具（支持添加多个微信号，互不覆盖）：
+   ```bash
+   # 登录第一个账号
+   npm run login:weixin -- --name "主号"
+
+   # 登录第二个账号
+   npm run login:weixin -- --name "工作号"
+
+   # 查看已绑定的微信账号列表
+   npm run login:weixin -- --list
+   ```
+2. 用手机微信扫码授权后，凭证会自动写入 `gateway.local.json` 的 `weixin.accounts`；
+3. 给对应微信助手发一条消息获取你的 `user_id`（形如 `xxx@im.wechat`），填入该账号的 `allowedUserIds` 即可。
+
+### 3. Telegram（Long Polling）
+1. 在 Telegram 中找 `@BotFather` 创建 Bot，获取 `botToken`；
+2. 在 `gateway.local.json` 中设置 `telegram.enabled = true` 并填入 `botToken`；
+3. 给 Bot 发一条私聊消息获取你的数字 `user_id`，填入 `telegram.allowedUserIds`。
+   - Telegram 消息自动附带快捷内联按钮：**「✅ 确认」** 与 **「🆕 新会话」**。
+
+---
+
+## 五、多 Agent 配置与扩展
+
+网关内置 `antigravity`（默认）和 `codex`（自动识别 `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`），同时支持在 `gateway.local.json` 的 `agents.providers` 中自由扩展任意本地 Agent。
+
+### 1. 调整内置 Codex 配置
+```json
+{
+  "agents": {
+    "defaultAgent": "antigravity",
+    "providers": {
+      "codex": {
+        "enabled": true,
+        "label": "ChatGPT / Codex",
+        "mode": "app-server",
+        "sandbox": "workspace-write",
+        "model": "",
+        "aliases": ["codex", "gpt", "chatgpt"],
+        "timeoutSeconds": 600
+      }
+    }
+  }
+}
+```
+- `sandbox` 可选：`workspace-write`（推荐，可读写工作区代码）、`read-only`（纯只读分析）。
+- `mode` 默认 `app-server`（常驻进程、原线程续聊、Codex 桌面端 `project` 侧边栏直接可见）；如特殊需要也可改为 `exec`。
+
+### 2. 扩展通用本地 CLI Agent（例如 Claude Code / Gemini CLI / 自定义脚本）
+```json
+{
+  "agents": {
+    "providers": {
+      "claude": {
+        "type": "cli",
+        "label": "Claude Code",
+        "command": "claude",
+        "args": ["-p", "{prompt}", "--output-format", "json"],
+        "resumeArgs": ["-p", "{prompt}", "--resume", "{sessionId}", "--output-format", "json"],
+        "jsonOutputField": "result",
+        "sessionIdField": "session_id",
+        "aliases": ["claude", "cc"],
+        "timeoutSeconds": 600
+      }
+    }
+  }
+}
+```
+
+### 3. 扩展本地 OpenAI 兼容 HTTP Agent（例如 Ollama / LM Studio / Dify / 自建 FastAPI）
+```json
+{
+  "agents": {
+    "providers": {
+      "ollama": {
+        "type": "openai-http",
+        "label": "Local Qwen",
+        "endpoint": "http://127.0.0.1:11434/v1/chat/completions",
+        "model": "qwen2.5-coder",
+        "apiKey": "",
+        "systemPrompt": "你是本地代码助手，请用简洁中文回答。",
+        "aliases": ["ollama", "local"],
+        "timeoutSeconds": 180
+      }
+    }
+  }
+}
+```
+> HTTP Agent 会自动携带当前会话历史 `turns` 构造多轮 `messages` 上下文。
+
+---
+
+## 六、日常聊天指令速查
+
+所有指令在 **飞书 / 微信 / Telegram** 三端完全一致：
+
+| 你发送的内容 | 路由与执行效果 |
+| :--- | :--- |
+| 直接发任务（不带前缀） | 默认发给当前会话绑定的 Agent（未切换时为 **Antigravity**）；15 分钟内连续回复自动延续原会话 |
+| `/gpt <任务>` 或 `/codex <任务>` 或 `/chatgpt <任务>` | 将本条任务路由给本地 **ChatGPT / Codex**；接下来 15 分钟内直接回复（不用再加前缀）会自动在同一 Codex 线程内续聊 |
+| `/agent <名称> <任务>` | 按名称或别名指定任意已配置的本地 Agent（如 `/agent ollama 解释这段报错`） |
+| `/use gpt`（或直接发 `/gpt`） | 将当前聊天窗口的默认 Agent 固定切换为 **ChatGPT / Codex** |
+| `/use antigravity` | 将当前聊天窗口切回默认 **Antigravity** |
+| `/agents` | 列出所有已启用 Agent、可用状态、触发别名与当前会话绑定对象 |
+| `/status` | 查看独立网关 PID、运行时长、Antigravity 探针在线/离线状态、各 Agent 就绪情况与工作目录 |
+| `/new`（或 `/reset`、`/新对话`） | 清空当前上下文、释放 Codex 活跃线程锁并恢复默认 Agent（**Antigravity**） |
+| `/new <新任务>` | 强制新开对话并直接执行新任务 |
+
+### 路由优先级规则
+1. **显式前缀最高**：消息开头带 `/gpt`、`/codex`、`/agent <name>` 时，直接切到对应 Agent（若与上轮 Agent 不同，自动开启干净新线程，不混用历史）；
+2. **活跃线程延续**：15 分钟内（或飞书/TG 引用历史消息）未带前缀时，自动沿用原线程的 Agent 与会话 ID；
+3. **窗口置顶默认**：无活跃线程时，使用 `/use <agent>` 置顶的 Agent；
+4. **全局默认兜底**：回退到 `agents.defaultAgent`（默认 `antigravity`）。
+
+---
+
+## 七、文件与图片收发说明
+
+### 1. 给 Agent 发文件 / 截图（目前微信渠道支持）
+- 发给微信助手的文件与图片会自动解密保存到 `data/inbox/weixin/`，并把本地路径注入提示词。
+- **支持的文件类型**：图片（`.png/.jpg/.jpeg/.webp/.gif`）、文档（`.pdf/.docx/.xlsx/.pptx/.md/.txt/.csv`）、代码与数据（`.json/.yaml/.js/.ts/.py/.log` 等，单文件上限 50 MB）。
+- **给 Antigravity 发文件**：直接把文件/截图发给微信助手即可。
+- **给 ChatGPT / Codex 发文件或截图**：
+  1. 先发一句 `/use gpt`（或 `/gpt 我待会儿发你个文件/截图`）；
+  2. 紧接着直接把文件或截图发给微信助手；
+  3. Codex 会自动读取文件内容，**图片会自动以原生 `localImage` 视觉输入传给 GPT 看图**。
+
+### 2. Agent 生成的文件与图片自动回传微信
+- **Antigravity 生成文件**：在最终回复中带 `file://` 链接且位于工作区或当前对话 artifact 目录内的交付物（`.md/.pdf/.docx/.xlsx/.png/.jpg/.zip/.json/.mp4` 等，上限 25 MB，自动屏蔽 `.env` / `.local.json` / 密钥等敏感文件），网关会自动加密上传回传微信。
+- **ChatGPT / Codex 生成图片**：Codex 内置生图工具保存在 `~/.codex/generated_images/<threadId>/` 的新图片，每轮结束后网关会自动比对快照并加密上传推送到你的微信。
+
+---
+
+## 八、服务运维、热重载与切换回滚
+
+### 1. 日常运维命令（macOS LaunchAgent）
+```bash
+# 查看网关配置、渠道与探针状态
+npm --prefix <GATEWAY_DIR> run status
+
+# 修改网关代码后 1 秒重启（无需重启 Antigravity！）
+launchctl kickstart -k gui/$(id -u)/com.local.multi-agent-gateway
+
+# 实时查看日志
+tail -f <GATEWAY_DIR>/logs/gateway.stdout.log
+tail -f <GATEWAY_DIR>/logs/gateway.stderr.log
+
+# 临时停止独立网关
+launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.local.multi-agent-gateway.plist
+
+# 重新启动独立网关
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.local.multi-agent-gateway.plist
+```
+
+### 2. 本地开发热重载模式
+如果要连续调试代码，可先 `bootout` 暂停后台 `launchd` 服务（避免与开发进程双跑冲突），然后在终端运行：
+```bash
+cd <GATEWAY_DIR>
+npm run dev
+```
+保存任意 `src/*.js` 文件后自动 1 秒热重载；开发完毕停掉终端并用 `launchctl bootstrap` 恢复后台常驻。
+
+### 3. 切换与回滚脚本
+- **从旧版 `.agents/feishu-bridge` 切换**：`bash scripts/cutover.sh`
+- **紧急回滚回旧版 Sidecar**：`bash scripts/rollback.sh`（回滚后重启一次 Antigravity 客户端即可恢复旧桥接）
+
+---
+
+## 九、常见问题排查（FAQ）
+
+1. **发消息提示「Antigravity 客户端当前未运行或探针离线」**
+   - 检查本机 Antigravity 客户端是否已打开；
+   - 运行 `npm run status` 查看 `~/.multi-agent-gateway/antigravity-runtime.json` 状态；
+   - 检查 `~/.gemini/config/config.json` 中 `sidecars["antigravity-gateway-probe"].enabled` 是否为 `true`；
+   - 离线期间不影响发送 `/gpt` 使用本地 Codex。
+2. **微信 / 飞书发消息没反应**
+   - 运行 `tail -n 50 logs/gateway.stderr.log` 和 `logs/gateway.stdout.log` 检查是否断网或白名单拦截；
+   - 确认没有同时运行两份网关实例（`ps aux | grep multiAgentGateway` 应只有一个 `src/index.js` 进程）。
+3. **微信日志提示 `errcode=-14`（会话过期）**
+   - 重新扫码刷新该账号凭证即可：`npm run login:weixin -- --name "<账号名>"`（无需重启网关，保存后自动生效）。
+4. **Codex 提示未登录或 401**
+   - 在终端执行一次登录授权：
+     ```bash
+     /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex login
+     ```
+5. **在 Codex 桌面端侧边栏刚发完消息没立刻看到新对话**
+   - 确认桌面端左侧 `Projects` 下已添加与 `workspaceDir` 一致的目录，点击折叠/展开项目或切一下项目即可刷新列表。
+   - 如要在桌面端亲自接管某个由微信/飞书刚聊过的 Codex 线程，先在聊天里发一句 `/new`（或等待 20 分钟空闲超时）让网关自动释放线程写锁即可。
+
+---
+
+## 十、安全与隐私须知
+
+- **切勿提交敏感文件到 Git**：`.gitignore` 已屏蔽 `gateway.local.json`、`data/`、`logs/` 和 `node_modules/`，推送仓库前建议用 `git status` 二次确认。
+- **文件权限保护**：`gateway.local.json` 与 `~/.multi-agent-gateway/antigravity-runtime.json` 均保持 `600` 权限（仅本机当前用户可读）。
+- **最小白名单原则**：每个渠道（飞书、Telegram、微信各账号）的白名单均只填写你本人账号 ID，禁止开放群聊或留空白名单。

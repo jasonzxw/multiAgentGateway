@@ -1,0 +1,42 @@
+{
+  "workspaceDir": "/path/to/your/workspace",
+  "appId": "cli_xxxxxxxxxx",
+  "appSecret": "xxxxxxxxxxxxxxxxxxxxxxxx",
+  "domain": "feishu",
+  "allowedOpenIds": [],
+  "projectId": "",
+  "model": "flash",
+  "stallAlertSeconds": 60,
+  "sessionTimeoutMinutes": 15,
+  "agents": {
+    "defaultAgent": "antigravity",
+    "providers": {
+      "codex": {
+        "enabled": true,
+        "label": "ChatGPT / Codex",
+        "mode": "app-server",
+        "sandbox": "workspace-write",
+        "aliases": ["codex", "gpt", "chatgpt"],
+        "timeoutSeconds": 600
+      }
+    }
+  },
+  "telegram": {
+    "enabled": false,
+    "botToken": "",
+    "allowedUserIds": []
+  },
+  "weixin": {
+    "enabled": false,
+    "accounts": [
+      {
+        "name": "主号",
+        "enabled": true,
+        "botToken": "",
+        "botId": "",
+        "baseUrl": "https://ilinkai.weixin.qq.com",
+        "allowedUserIds": []
+      }
+    ]
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "multi-agent-gateway",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone multi-channel (Feishu / Telegram / WeChat) gateway routing to local AI agents (Antigravity via thin probe, ChatGPT/Codex, CLI, OpenAI HTTP)",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "probe": "node probe/antigravity-probe.mjs",
+    "status": "node scripts/status.mjs",
+    "login:weixin": "node src/login-weixin.mjs",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.44.0",
+    "qrcode-terminal": "^0.12.0"
+  }
+}
