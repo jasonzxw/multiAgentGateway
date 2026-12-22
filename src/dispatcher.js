@@ -88,6 +88,7 @@ export async function dispatchChannelMessage({
   config,
   sessions,
   activeWatchers,
+  onReloadRequested = null,
   log = () => {},
   deps = {},
 }) {
@@ -111,6 +112,94 @@ export async function dispatchChannelMessage({
   if (cmd.action === 'list_commands') {
     await replyFn(formatCommandsHelpText(agentRegistry), { kind: 'system' });
     return { status: 'commands_listed' };
+  }
+
+  if (cmd.action === 'stop') {
+    let abortedCount = 0;
+    const latestTid = chatKey ? sessions.state?.chatLatest?.[chatKey] : '';
+    const latestThread = latestTid ? sessions.state?.threads?.[latestTid] : null;
+    const candidateKeys = new Set();
+    if (latestThread?.lastConversationId) candidateKeys.add(latestThread.lastConversationId);
+    if (latestThread?.agentSessionId) candidateKeys.add(latestThread.agentSessionId);
+    if (latestTid) {
+      for (const key of activeWatchers.keys()) {
+        if (key === latestTid || key.endsWith(`:${latestTid}`) || key.startsWith(`chat:${chatKey}:`)) {
+          candidateKeys.add(key);
+        }
+      }
+    }
+    for (const [key, ctrl] of activeWatchers.entries()) {
+      if (candidateKeys.has(key) || ctrl?.__chatKey === chatKey) {
+        try {
+          ctrl.abort();
+          activeWatchers.delete(key);
+          abortedCount += 1;
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (latestThread?.agent === 'codex' && latestThread?.agentSessionId) {
+      void releaseCodexThread(latestThread.agentSessionId);
+    }
+    await replyFn(
+      abortedCount > 0
+        ? `🛑 已中止当前会话正在执行的 ${abortedCount} 个任务。`
+        : 'ℹ️ 当前会话没有正在运行中的任务。',
+      { kind: 'system' },
+    );
+    return { status: 'stopped', abortedCount };
+  }
+
+  if (cmd.action === 'reload') {
+    await replyFn('🔄 正在平滑重启独立网关（约 1~3 秒自动恢复，无需重启 Antigravity）…', { kind: 'system' });
+    if (typeof onReloadRequested === 'function') {
+      setTimeout(() => {
+        void onReloadRequested();
+      }, 300);
+    }
+    return { status: 'reloading' };
+  }
+
+  if (cmd.action === 'rename_topic') {
+    const newName = String(cmd.topic || '').trim();
+    const latestTid = chatKey ? sessions.state?.chatLatest?.[chatKey] : '';
+    if (!latestTid || !sessions.state?.threads?.[latestTid]) {
+      if (typeof sessions.setPendingTopic === 'function') {
+        sessions.setPendingTopic(chatKey, newName);
+      }
+      await replyFn(`✅ 当前暂无活跃会话，已预置话题名「${newName}」，下条消息将自动使用该名称。`, { kind: 'system' });
+      return { status: 'topic_created', topic: newName };
+    }
+    sessions.bindThreadTopic(chatKey, latestTid, newName);
+    const t = sessions.state.threads[latestTid];
+    const badge = formatReplyBadge({ agentId: t.agent || 'antigravity', topic: newName });
+    await replyFn(`✅ 已将当前会话重命名为 ${badge}（发 /ls 可随时查看与切换）。`, { kind: 'system' });
+    return { status: 'topic_renamed', threadId: latestTid, topic: newName };
+  }
+
+  if (cmd.action === 'delete_topic') {
+    const target = String(cmd.topic || '').trim();
+    let hitThread = null;
+    if (/^\d+$/.test(target)) {
+      const idx = Number(target);
+      const list = typeof sessions.listChatThreads === 'function' ? sessions.listChatThreads(chatKey, 20) : [];
+      const item = list.find((it) => it.index === idx);
+      if (item) hitThread = sessions.state?.threads?.[item.id] || null;
+    } else if (typeof sessions.findThreadByTopic === 'function') {
+      hitThread = sessions.findThreadByTopic(chatKey, target);
+    }
+    if (!hitThread) {
+      await replyFn(`❌ 未找到话题「${target}」，请先发 /ls 查看列表。`, { kind: 'error' });
+      return { status: 'topic_not_found', topic: target };
+    }
+    if (hitThread.agent === 'codex' && hitThread.agentSessionId) {
+      void releaseCodexThread(hitThread.agentSessionId);
+    }
+    const deleted = typeof sessions.deleteThread === 'function' ? sessions.deleteThread(chatKey, hitThread.id) : null;
+    const label = deleted?.topic || target;
+    await replyFn(`🗑️ 已删除话题「${label}」。`, { kind: 'system' });
+    return { status: 'topic_deleted', threadId: hitThread.id, topic: label };
   }
 
   if (cmd.action === 'list_topics') {
@@ -346,6 +435,7 @@ export async function dispatchChannelMessage({
       prevController.abort();
     }
     const controller = new AbortController();
+    controller.__chatKey = chatKey;
     activeWatchers.set(watcherKey, controller);
 
     const badge = formatReplyBadge({ agentId: targetAgent.id, agentLabel: targetAgent.label, topic: thread.topic });
@@ -583,6 +673,7 @@ export async function dispatchChannelMessage({
       prevController.abort();
     }
     const controller = new AbortController();
+    controller.__chatKey = chatKey;
     activeWatchers.set(conversationId, controller);
 
     void monitorFn({

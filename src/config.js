@@ -181,6 +181,27 @@ export function loadConfig({
     fileWeixin.inboxDir ||
     (workspaceDir ? path.join(workspaceDir, '.agents', 'inbox', 'weixin') : path.join(DATA_DIR, 'inbox', 'weixin'))
   ).trim();
+  const feishuInboxDir = (
+    env.GATEWAY_FEISHU_INBOX_DIR ||
+    fileConfig.feishuInboxDir ||
+    (workspaceDir ? path.join(workspaceDir, '.agents', 'inbox', 'feishu') : path.join(DATA_DIR, 'inbox', 'feishu'))
+  ).trim();
+  const telegramInboxDir = (
+    env.GATEWAY_TELEGRAM_INBOX_DIR ||
+    fileTelegram.inboxDir ||
+    (workspaceDir ? path.join(workspaceDir, '.agents', 'inbox', 'telegram') : path.join(DATA_DIR, 'inbox', 'telegram'))
+  ).trim();
+  const coalesceWindowRaw =
+    env.GATEWAY_COALESCE_WINDOW_MS !== undefined
+      ? Number(env.GATEWAY_COALESCE_WINDOW_MS)
+      : fileConfig.coalesceWindowMs !== undefined
+        ? Number(fileConfig.coalesceWindowMs)
+        : 1500;
+  const coalesceWindowMs = Number.isFinite(coalesceWindowRaw) && coalesceWindowRaw >= 0 ? coalesceWindowRaw : 1500;
+  const retentionDaysRaw = Number(env.GATEWAY_RETENTION_DAYS || fileConfig.retentionDays || 14);
+  const retentionDays = Number.isFinite(retentionDaysRaw) && retentionDaysRaw >= 1 ? retentionDaysRaw : 14;
+  const maxLogBytesRaw = Number(env.GATEWAY_MAX_LOG_BYTES || fileConfig.maxLogBytes || 10 * 1024 * 1024);
+  const maxLogBytes = Number.isFinite(maxLogBytesRaw) && maxLogBytesRaw >= 1024 * 1024 ? maxLogBytesRaw : 10 * 1024 * 1024;
   const weixinDeliverablesDir = (
     env.GATEWAY_WEIXIN_DELIVERABLES_DIR ||
     fileWeixin.deliverablesDir ||
@@ -229,6 +250,11 @@ export function loadConfig({
     stallAlertSeconds,
     sessionTimeoutMinutes,
     compactAck,
+    coalesceWindowMs,
+    retentionDays,
+    maxLogBytes,
+    feishuInboxDir,
+    telegramInboxDir,
     agents,
     telegram: {
       enabled: tgEnabled,

@@ -59,24 +59,27 @@ multiAgentGateway/
 │   ├── cutover.sh                               # 从旧 .agents/feishu-bridge 一键切换脚本
 │   └── rollback.sh                              # 一键回滚到旧版 Sidecar 脚本
 ├── src/
-│   ├── index.js                                 # 独立网关主入口
+│   ├── index.js                                 # 独立网关主入口（含优雅退出与保洁调度）
 │   ├── config.js                                # 配置加载与文件变更热重载
 │   ├── runtime.js                               # Antigravity 探针运行态解析（校验 PID 与心跳）
 │   ├── antigravity.js                           # Antigravity HTTP Connect 与 agentapi 封装
 │   ├── agents.js                                # 多 Agent 注册表、常驻 Codex 客户端、CLI/HTTP 执行器
+│   ├── chat-queue.js                            # 按聊天串行队列 + 1.5s 文字/截图连发防抖合并
+│   ├── housekeeping.js                          # 过期附件/交付物 TTL 清理与大日志安全轮转
+│   ├── notifier.js                              # 跨渠道异常告警（如微信过期自动通知飞书/TG）
 │   ├── dispatcher.js                            # 渠道无关核心路由分发器
 │   ├── message.js                               # 斜杠指令解析与消息构造
-│   ├── monitor.js                               # Antigravity 异步轮询监控与审批卡住告警
-│   ├── session.js                               # 多轮会话持久化（data/sessions.json）
+│   ├── monitor.js                               # Antigravity 异步轮询监控与智能审批卡住告警
+│   ├── session.js                               # 多轮会话与命名话题持久化（data/sessions.json）
 │   ├── login-weixin.mjs                         # 微信多账号交互式扫码登录工具
 │   └── channels/
-│       ├── feishu.js                            # 飞书 WebSocket 长连接适配器
-│       ├── telegram.js                          # Telegram Long Polling 适配器
+│       ├── feishu.js                            # 飞书 WebSocket 长连接适配器（含图片/文件下载）
+│       ├── telegram.js                          # Telegram Long Polling 适配器（含双向图片/文件收发）
 │       ├── weixin.js                            # 微信 iLink 多账号长轮询适配器
-│       └── weixin-media.js                      # 微信 AES-128-ECB 附件加解密与 CDN 收发
-├── data/                                        # 本机运行态数据（sessions / 游标 / 附件，已 gitignore）
-├── logs/                                        # 网关标准输出与错误日志（已 gitignore）
-└── test/                                        # 46 项自动化单元测试
+│       └── weixin-media.js                      # 微信 AES-128-ECB 附件加解密、长回复折叠与交付物提取
+├── data/                                        # 本机运行态数据（sessions / 游标 / 交付物，已 gitignore）
+├── logs/                                        # 网关标准输出与错误日志（超过 10 MB 自动轮转，已 gitignore）
+└── test/                                        # 自动化单元测试套件
 ```
 
 ---
@@ -95,7 +98,7 @@ cd <GATEWAY_DIR>
 # 1. 安装依赖（如首次克隆）
 npm install
 
-# 2. 跑全量单元测试（46 项）
+# 2. 跑全量单元测试
 npm test
 
 # 3. 查看当前配置与探针状态
@@ -112,12 +115,15 @@ npm run status
 | `domain` | `feishu`（国内飞书）或 `lark`（国际版） | `"feishu"` |
 | `allowedOpenIds` | 飞书私聊白名单（**空数组时默认拒绝所有人并回传你的 `open_id`**） | `[]` |
 | `projectId` / `model` | Antigravity 默认工作区 ID 与模型 | `flash` |
-| `stallAlertSeconds` | Antigravity 等待客户端审批超过该秒数时主动发提醒 | `60` |
+| `stallAlertSeconds` | Antigravity 等待客户端审批超过该秒数时主动发提醒（自动附带卡住的命令/工具摘要） | `60` |
 | `sessionTimeoutMinutes` | 同一会话自动续聊超时时间（分钟） | `15` |
+| `coalesceWindowMs` | 同一聊天短时间连发文字+截图时的合并防抖窗口（毫秒，设为 `0` 关闭） | `1500` |
+| `retentionDays` | `data/deliverables`、`data/replied` 及各渠道 inbox 附件自动清理保留天数 | `14` |
+| `maxLogBytes` | 网关标准日志单文件上限（超过自动 copy-and-truncate 轮转保留 `.1`） | `10485760` (10 MB) |
 | `antigravityRuntimePath` | 探针状态文件路径 | `~/.multi-agent-gateway/antigravity-runtime.json` |
 | `agents` | 默认 Agent 及各本地 Agent 扩展配置 | 默认 `antigravity` + `codex` |
 | `telegram` | Telegram Bot Token 与 `allowedUserIds` 白名单 | 默认关闭 |
-| `weixin` | 微信多账号 `accounts` 列表与各账号白名单 | 默认关闭 |
+| `weixin` | 微信多账号 `accounts` 列表、`longReplyThreshold`（默认 `1500`）与白名单 | 默认关闭 |
 
 ### 环境变量覆盖（可选）
 所有核心配置均可通过环境变量临时覆盖：`GATEWAY_CONFIG_PATH`、`GATEWAY_WORKSPACE_DIR`、`GATEWAY_DEFAULT_AGENT`、`GATEWAY_ANTIGRAVITY_RUNTIME_PATH`、`FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`TELEGRAM_BOT_TOKEN`、`WEIXIN_ENABLED` 等。
@@ -237,14 +243,21 @@ npm run status
 | `/t <话题名> [任务]` | 创建或切回指定名称的独立话题（可先发 `/t 绘图bug` 再发语音） |
 | `/t <编号> [任务]` | 按 `/ls` 编号秒切回历史话题 |
 | `/ls`（或 `/topics`） | 查看最近活跃话题列表（含编号、Agent 徽标、时间与摘要） |
-| 直接发消息 / 语音 | 默认发给当前会话 Agent（未切换时为 **Antigravity**）；微信长按「引用」任意历史回复可自动跳回该旧会话续聊 |
-| `/gpt <任务>` / `/codex <任务>` | 路由到本地 **ChatGPT / Codex**（原线程续聊、桌面端侧边栏可见、支持微信发图与生图回传） |
+| `/rename <新话题名>` | 重命名当前活跃话题（或设置待生效的话题名） |
+| `/del <编号或话题名>` | 删除不再需要的旧话题并释放对应 Codex 线程锁 |
+| `/stop`（或 `/cancel`） | 立即中止当前聊天正在监控/执行的任务并释放 Codex 锁 |
+| `/reload` | 优雅重启网关进程（`launchd` 1~3 秒自动拉起，无需触碰 Antigravity） |
+| 直接发消息 / 语音 | 默认发给当前会话 Agent（未切换时为 **Antigravity**）；1.5s 内连发的文字和截图会自动合并成同一轮；微信长按「引用」历史回复可自动跳回旧会话续聊 |
+| `/gpt <任务>` / `/codex <任务>` | 路由到本地 **ChatGPT / Codex**（原线程续聊、桌面端侧边栏可见、支持图片视觉输入与生图/交付物回传） |
 | `/use gpt` / `/use antigravity` | 切换当前聊天窗口默认 Agent |
 | `/agents` | 查看所有可用本地 Agent 及别名 |
 | `/status` | 查看网关 PID、运行时长、当前活跃话题、Antigravity 探针在线状态及各 Agent 就绪情况 |
 | `/new`（或 `/reset`） | 重置当前上下文并恢复默认 Agent（历史命名话题仍保留在 `/ls` 中） |
 
-> **微信防刷屏优化**：默认启用极简 1 行回执（`⏳ [AG · 话题] 原会话续聊中…`）与回复徽标（`[AG]` / `[GPT]`）；当微信单条回复超过 `1500` 字（可通过 `weixin.longReplyThreshold` 调整，设为 `0` 关闭）时，聊天窗口仅发精简摘要，完整 Markdown 原文自动打包为 `.md` 文件附件发送。
+> **防刷屏与高可靠保护**：
+> - **连发合并与串行队列**：同一聊天 1.5 秒内连续发送「文字 + 截图/文件」会自动合并为单轮任务并按聊天串行执行，避免并发撞出多个新会话（斜杠指令即时生效不等待）；
+> - **微信长回复折叠**：默认启用极简 1 行回执（`⏳ [AG · 话题] 原会话续聊中…`）与回复徽标（`[AG]` / `[GPT]`）；超过 `1500` 字（可通过 `weixin.longReplyThreshold` 调整，设为 `0` 关闭）时，聊天窗口仅发精简摘要，完整 Markdown 原文自动打包为 `.md` 文件附件发送；
+> - **跨渠道断线告警**：微信某账号出现 `errcode=-14` 会话过期时，网关会自动通过其他健康的渠道（飞书 / Telegram）发提醒（6 小时内防重复刷屏）。
 
 ### 路由优先级规则
 1. **显式前缀最高**：消息开头带 `/gpt`、`/codex`、`/agent <name>` 时，直接切到对应 Agent（若与上轮 Agent 不同，自动开启干净新线程，不混用历史）；
@@ -256,18 +269,18 @@ npm run status
 
 ## 七、文件与图片收发说明
 
-### 1. 给 Agent 发文件 / 截图（目前微信渠道支持）
-- 发给微信助手的文件与图片会自动解密保存到 `<workspaceDir>/.agents/inbox/weixin/`（位于工作区内部，Antigravity 与 Codex 均可在沙箱内直接零弹窗读取），并把本地路径注入提示词。
-- **支持的文件类型**：图片（`.png/.jpg/.jpeg/.webp/.gif`）、文档（`.pdf/.docx/.xlsx/.pptx/.md/.txt/.csv`）、代码与数据（`.json/.yaml/.js/.ts/.py/.log` 等，单文件上限 50 MB）。
-- **给 Antigravity 发文件**：直接把文件/截图发给微信助手即可。
+### 1. 给 Agent 发文件 / 截图（微信 / 飞书 / Telegram 全渠道支持）
+- 发给机器人/微信助手的文件、截图与音频会自动下载（微信自动 AES-128-ECB 解密）保存到 `<workspaceDir>/.agents/inbox/<channel>/`（位于工作区内部，Antigravity 与 Codex 均可在沙箱内直接零弹窗读取），并把本地路径注入提示词。
+- **支持的文件类型**：图片（`.png/.jpg/.jpeg/.webp/.gif`）、文档（`.pdf/.docx/.xlsx/.pptx/.md/.txt/.csv`）、代码与数据（`.json/.yaml/.js/.ts/.py/.log` 等，单文件上限 50 MB；Telegram 还支持语音/音频下载）。
+- **给 Antigravity 发文件**：直接把文件/截图发给微信 / 飞书 / Telegram 即可（1.5 秒内连续发送文字和截图会自动合并成一轮）。
 - **给 ChatGPT / Codex 发文件或截图**：
   1. 先发一句 `/use gpt`（或 `/gpt 我待会儿发你个文件/截图`）；
-  2. 紧接着直接把文件或截图发给微信助手；
+  2. 紧接着直接把文件或截图发给机器人；
   3. Codex 会自动读取文件内容，**图片会自动以原生 `localImage` 视觉输入传给 GPT 看图**。
 
-### 2. Agent 生成的文件与图片自动回传微信
-- **Antigravity 生成文件**：在最终回复中带 `file://` 链接且位于工作区或当前对话 artifact 目录内的交付物（`.md/.pdf/.docx/.xlsx/.png/.jpg/.zip/.json/.mp4` 等，上限 25 MB，自动屏蔽 `.env` / `.local.json` / 密钥等敏感文件），网关会自动加密上传回传微信。
-- **ChatGPT / Codex 生成图片**：Codex 内置生图工具保存在 `~/.codex/generated_images/<threadId>/` 的新图片，每轮结束后网关会自动比对快照并加密上传推送到你的微信。
+### 2. Agent 生成的文件与图片自动回传（微信 & Telegram）
+- **Antigravity / Codex 文本引用交付物**：在最终回复中通过 `file://` 链接或反引号绝对路径（如 `` `/path/to/report.md` ``）引用且位于工作区或当前对话 artifact 目录内的交付物（`.md/.pdf/.docx/.xlsx/.png/.jpg/.zip/.json/.mp4` 等，上限 25 MB，自动屏蔽 `.env` / `.local.json` / 密钥等敏感文件），网关会自动上传回传到微信和 Telegram。
+- **ChatGPT / Codex 生成图片**：Codex 内置生图工具保存在 `~/.codex/generated_images/<threadId>/` 的新图片，每轮结束后网关会自动比对快照并推送到你的微信或 Telegram。
 
 ---
 

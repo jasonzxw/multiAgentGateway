@@ -116,9 +116,38 @@ export class SessionStore {
     if (!chatId || !threadId || !clean || !this.state.threads[threadId]) return;
     if (!this.state.chatTopics) this.state.chatTopics = {};
     if (!this.state.chatTopics[chatId]) this.state.chatTopics[chatId] = {};
+    const oldTopic = this.state.threads[threadId].topic;
+    if (oldTopic && oldTopic !== clean && this.state.chatTopics[chatId][oldTopic] === threadId) {
+      delete this.state.chatTopics[chatId][oldTopic];
+    }
     this.state.threads[threadId].topic = clean;
     this.state.chatTopics[chatId][clean] = threadId;
     this.save();
+  }
+
+  deleteThread(chatId, threadId) {
+    const thread = this.state.threads?.[threadId];
+    if (!thread) return null;
+    delete this.state.threads[threadId];
+    if (chatId && this.state.chatLatest?.[chatId] === threadId) {
+      delete this.state.chatLatest[chatId];
+    }
+    if (chatId && this.state.chatTopics?.[chatId]) {
+      for (const [name, tid] of Object.entries(this.state.chatTopics[chatId])) {
+        if (tid === threadId) {
+          delete this.state.chatTopics[chatId][name];
+        }
+      }
+    }
+    if (this.state.messageToThread) {
+      for (const [mid, tid] of Object.entries(this.state.messageToThread)) {
+        if (tid === threadId) {
+          delete this.state.messageToThread[mid];
+        }
+      }
+    }
+    this.save();
+    return thread;
   }
 
   findThreadByTopic(chatId, topicName) {

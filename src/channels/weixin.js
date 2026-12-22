@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR, GATEWAY_DIR } from '../config.js';
 import { MessageDeduplicator } from '../message.js';
+import { ChatMessageCoalescer } from '../chat-queue.js';
 import { dispatchChannelMessage } from '../dispatcher.js';
 import {
   DEFAULT_LONG_REPLY_THRESHOLD,
@@ -403,6 +404,8 @@ function startWeixinAccountPoller({
   getConfig,
   getSessionStore,
   activeWatchers,
+  onReloadRequested = null,
+  notifier = null,
   log,
   fetchImpl,
   cursorBaseDir,
@@ -437,6 +440,128 @@ function startWeixinAccountPoller({
       return '';
     }
   }
+
+  const coalescer = new ChatMessageCoalescer({
+    windowMs: getConfig().coalesceWindowMs ?? 1500,
+    onFlush: async (items) => {
+      if (!items || items.length === 0) return;
+      const config = getConfig();
+      const account = getFreshAccount(config);
+      if (!account) return;
+
+      const last = items[items.length - 1];
+      const combinedText = items.map((it) => it.text).filter(Boolean).join('\n\n');
+      const firstQuoted = items.find((it) => it.quotedText)?.quotedText || '';
+      const weixinInboxDir = config?.weixin?.inboxDir || DEFAULT_WEIXIN_INBOX_DIR;
+      const sessions = getSessionStore(config.sessionTimeoutMinutes);
+
+      if (items.length > 1) {
+        log('info', `[weixin:${account.name}] Coalesced ${items.length} consecutive messages for ${last.chatKey}`);
+      }
+
+      await dispatchChannelMessage({
+        channel: 'weixin',
+        chatKey: last.chatKey,
+        messageKey: last.messageKey,
+        parentMessageKey: '',
+        rootMessageKey: '',
+        quotedText: firstQuoted,
+        rawChatId: last.rawChatId,
+        rawMessageId: last.rawMessageId,
+        senderId: last.senderId,
+        text: combinedText,
+        replyFn: async (replyTextBody, options = {}) => {
+          let textToSend = replyTextBody;
+          let foldedMdPath = '';
+
+          if (options?.kind === 'result') {
+            const threshold =
+              config?.weixin?.longReplyThreshold !== undefined
+                ? config.weixin.longReplyThreshold
+                : DEFAULT_LONG_REPLY_THRESHOLD;
+            const deliverablesDir = config?.weixin?.deliverablesDir || DEFAULT_WEIXIN_DELIVERABLES_DIR;
+            const folded = buildWeixinSummaryAndMarkdown(replyTextBody, {
+              threshold,
+              outDir: deliverablesDir,
+              topic: options.topic || '',
+              agent: options.agent || '',
+            });
+            if (folded.folded) {
+              textToSend = folded.text;
+              foldedMdPath = folded.mdFilePath;
+            }
+          }
+
+          const sentKey = await safeReply({
+            account,
+            toUserId: last.rawChatId,
+            contextToken: last.contextToken,
+            text: textToSend,
+          });
+
+          // Automatically upload and push local generated files/images referenced in final replies!
+          if (options?.kind === 'result') {
+            const allowedRoots = [config.workspaceDir || DEFAULT_WORKSPACE_ROOT, GATEWAY_DIR];
+            if (options.conversationId) {
+              allowedRoots.push(path.join(DEFAULT_BRAIN_DIR, options.conversationId));
+            }
+            const filesToSend = extractOutboundLocalFiles(replyTextBody, {
+              allowedRoots,
+              inboxDir: weixinInboxDir,
+            });
+            if (foldedMdPath && !filesToSend.includes(foldedMdPath) && fs.existsSync(foldedMdPath)) {
+              filesToSend.unshift(foldedMdPath);
+            }
+            // Also include media/files generated directly by external agents (e.g. Codex generated_images)
+            if (Array.isArray(options.generatedFiles) && options.generatedFiles.length > 0) {
+              for (const extraFile of options.generatedFiles) {
+                if (extraFile && !filesToSend.includes(extraFile) && fs.existsSync(extraFile)) {
+                  filesToSend.push(extraFile);
+                }
+              }
+            }
+            for (const localFile of filesToSend) {
+              try {
+                const sentMedia = await sendWeixinMediaFile(
+                  {
+                    baseUrl: account.baseUrl,
+                    botToken: account.botToken,
+                    toUserId: last.rawChatId,
+                    contextToken: last.contextToken || latestContextTokens.get(last.rawChatId) || '',
+                    filePath: localFile,
+                  },
+                  fetchImpl,
+                );
+                log(
+                  'info',
+                  `[weixin:${account.name}] Auto-uploaded ${sentMedia.kind} "${sentMedia.fileName}" -> ${last.rawChatId}`,
+                );
+              } catch (err) {
+                log(
+                  'error',
+                  `[weixin:${account.name}] Failed to auto-upload "${localFile}":`,
+                  err?.message || String(err),
+                );
+                await safeReply({
+                  account,
+                  toUserId: last.rawChatId,
+                  contextToken: last.contextToken,
+                  text: `⚠️ 文件「${path.basename(localFile)}」自动回传微信失败：${err?.message || err}`,
+                });
+              }
+            }
+          }
+
+          return sentKey;
+        },
+        config,
+        sessions,
+        activeWatchers,
+        onReloadRequested,
+        log,
+      });
+    },
+  });
 
   async function handleInboundMessage(msg) {
     const config = getConfig();
@@ -529,110 +654,20 @@ function startWeixinAccountPoller({
       return;
     }
 
-    const sessions = getSessionStore(config.sessionTimeoutMinutes);
     const safeAcc = sanitizeAccountId(account.id);
     const chatKey = `wx:${safeAcc}:${access.userId}`;
     const messageKey = `wx:${safeAcc}:${access.userId}:${access.messageId}`;
 
-    await dispatchChannelMessage({
-      channel: 'weixin',
+    coalescer.windowMs = config.coalesceWindowMs ?? 1500;
+    await coalescer.push(chatKey, {
       chatKey,
       messageKey,
-      parentMessageKey: '',
-      rootMessageKey: '',
       quotedText,
       rawChatId: access.userId,
       rawMessageId: access.messageId,
       senderId: access.userId,
+      contextToken: access.contextToken,
       text: composedText,
-      replyFn: async (replyTextBody, options = {}) => {
-        let textToSend = replyTextBody;
-        let foldedMdPath = '';
-
-        if (options?.kind === 'result') {
-          const threshold =
-            config?.weixin?.longReplyThreshold !== undefined
-              ? config.weixin.longReplyThreshold
-              : DEFAULT_LONG_REPLY_THRESHOLD;
-          const deliverablesDir = config?.weixin?.deliverablesDir || DEFAULT_WEIXIN_DELIVERABLES_DIR;
-          const folded = buildWeixinSummaryAndMarkdown(replyTextBody, {
-            threshold,
-            outDir: deliverablesDir,
-            topic: options.topic || '',
-            agent: options.agent || '',
-          });
-          if (folded.folded) {
-            textToSend = folded.text;
-            foldedMdPath = folded.mdFilePath;
-          }
-        }
-
-        const sentKey = await safeReply({
-          account,
-          toUserId: access.userId,
-          contextToken: access.contextToken,
-          text: textToSend,
-        });
-
-        // Automatically upload and push local generated files/images referenced in final replies!
-        if (options?.kind === 'result') {
-          const allowedRoots = [config.workspaceDir || DEFAULT_WORKSPACE_ROOT, GATEWAY_DIR];
-          if (options.conversationId) {
-            allowedRoots.push(path.join(DEFAULT_BRAIN_DIR, options.conversationId));
-          }
-          const filesToSend = extractOutboundLocalFiles(replyTextBody, {
-            allowedRoots,
-            inboxDir: weixinInboxDir,
-          });
-          if (foldedMdPath && !filesToSend.includes(foldedMdPath) && fs.existsSync(foldedMdPath)) {
-            filesToSend.unshift(foldedMdPath);
-          }
-          // Also include media/files generated directly by external agents (e.g. Codex generated_images)
-          if (Array.isArray(options.generatedFiles) && options.generatedFiles.length > 0) {
-            for (const extraFile of options.generatedFiles) {
-              if (extraFile && !filesToSend.includes(extraFile) && fs.existsSync(extraFile)) {
-                filesToSend.push(extraFile);
-              }
-            }
-          }
-          for (const localFile of filesToSend) {
-            try {
-              const sentMedia = await sendWeixinMediaFile(
-                {
-                  baseUrl: account.baseUrl,
-                  botToken: account.botToken,
-                  toUserId: access.userId,
-                  contextToken: access.contextToken || latestContextTokens.get(access.userId) || '',
-                  filePath: localFile,
-                },
-                fetchImpl,
-              );
-              log(
-                'info',
-                `[weixin:${account.name}] Auto-uploaded ${sentMedia.kind} "${sentMedia.fileName}" -> ${access.userId}`,
-              );
-            } catch (err) {
-              log(
-                'error',
-                `[weixin:${account.name}] Failed to auto-upload "${localFile}":`,
-                err?.message || String(err),
-              );
-              await safeReply({
-                account,
-                toUserId: access.userId,
-                contextToken: access.contextToken,
-                text: `⚠️ 文件「${path.basename(localFile)}」自动回传微信失败：${err?.message || err}`,
-              });
-            }
-          }
-        }
-
-        return sentKey;
-      },
-      config,
-      sessions,
-      activeWatchers,
-      log,
     });
   }
 
@@ -663,6 +698,11 @@ function startWeixinAccountPoller({
           log(
             'error',
             `[weixin:${account.name}] iLink 会话已过期 (errcode=-14)，请运行 \`npm run login:weixin -- --name "${account.name}"\` 重新扫码。暂停 60 秒后重试。`,
+          );
+          void notifier?.notify(
+            `weixin-expired:${account.id}`,
+            `⚠️ 微信账号「${account.name}」iLink 会话已过期 (errcode=-14)，请在本机终端运行 \`npm run login:weixin -- --name "${account.name}"\` 重新扫码刷新。`,
+            { excludeChannel: 'weixin' },
           );
           await new Promise((resolve) => setTimeout(resolve, 60_000));
           continue;
@@ -708,6 +748,7 @@ function startWeixinAccountPoller({
   return {
     stop() {
       stopped = true;
+      coalescer.dispose();
     },
   };
 }
@@ -716,6 +757,8 @@ export function startWeixinChannel({
   getConfig,
   getSessionStore,
   activeWatchers,
+  onReloadRequested = null,
+  notifier = null,
   log,
   fetchImpl = fetch,
   cursorBaseDir = DATA_DIR,
@@ -740,6 +783,8 @@ export function startWeixinChannel({
           getConfig,
           getSessionStore,
           activeWatchers,
+          onReloadRequested,
+          notifier,
           log,
           fetchImpl,
           cursorBaseDir,

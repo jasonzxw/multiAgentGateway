@@ -161,6 +161,8 @@ export function formatCommandsHelpText(agentRegistry = null) {
     '- /t <话题名> [任务] ：创建或切回指定名称的独立话题（支持语音续聊）',
     '- /t <编号> [任务] ：按 /ls 编号秒切回历史话题',
     '- /ls 或 /topics ：查看最近活跃话题列表（含编号与绑定 Agent）',
+    '- /rename <新名称> ：给当前会话命名/重命名（便于在 /ls 中长期保留）',
+    '- /del <编号或话题名> ：删除已结束的旧话题',
     '- /new 或 /reset ：清空当前上下文并恢复默认 Agent（Antigravity）',
     '- 微信长按「引用」历史回复 ：自动跳回对应旧会话续聊',
     '',
@@ -178,8 +180,10 @@ export function formatCommandsHelpText(agentRegistry = null) {
 
   lines.push(
     '',
-    '【状态与帮助】',
+    '【控制与状态】',
+    '- /stop 或 /cancel ：立即中止当前会话正在执行的任务',
     '- /status ：查看网关 PID、运行时长、Antigravity 探针与各 Agent 在线状态',
+    '- /reload ：远程平滑重启独立网关（约 1~2 秒恢复，无需重启 Antigravity）',
     '- /order 或 /help ：查看本指令清单',
   );
 
@@ -215,6 +219,46 @@ export function parseUserCommand(rawText, agentRegistry = null) {
     return {
       action: 'list_commands',
       forceNew: false,
+      agent: '',
+      text: '',
+    };
+  }
+
+  if (/^\/(?:stop|cancel|abort|停止)$/i.test(trimmed)) {
+    return {
+      action: 'stop',
+      forceNew: false,
+      agent: '',
+      text: '',
+    };
+  }
+
+  if (/^\/(?:reload|restart|重启)$/i.test(trimmed)) {
+    return {
+      action: 'reload',
+      forceNew: false,
+      agent: '',
+      text: '',
+    };
+  }
+
+  const renameMatch = trimmed.match(/^\/(?:rename|重命名)\s+([^\s]+)$/i);
+  if (renameMatch) {
+    return {
+      action: 'rename_topic',
+      forceNew: false,
+      topic: String(renameMatch[1] || '').trim(),
+      agent: '',
+      text: '',
+    };
+  }
+
+  const delMatch = trimmed.match(/^\/(?:del|rm|delete|删除)\s+([^\s]+)$/i);
+  if (delMatch) {
+    return {
+      action: 'delete_topic',
+      forceNew: false,
+      topic: String(delMatch[1] || '').trim(),
       agent: '',
       text: '',
     };

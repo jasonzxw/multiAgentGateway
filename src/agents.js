@@ -400,7 +400,7 @@ export function buildCodexAppServerThreadName(promptText, channel = '') {
   const firstLine = String(promptText || '')
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .find((line) => line && !line.startsWith('【用户通过微信发送了以下本地附件')) || '新对话';
+    .find((line) => line && !/^【用户通过(?:微信|飞书|Telegram)发送了以下本地附件/.test(line)) || '新对话';
   const clean = firstLine.replace(/\s+/g, ' ').slice(0, 40);
   return `${prefix}: ${clean}`;
 }
@@ -854,6 +854,17 @@ export async function releaseCodexThread(threadId) {
   for (const client of codexClientPool.values()) {
     await client.releaseThread(threadId);
   }
+}
+
+export async function disposeAllCodexClients() {
+  for (const client of codexClientPool.values()) {
+    const activeIds = Array.from(client.loadedThreads || []);
+    for (const tid of activeIds) {
+      await client.releaseThread(tid);
+    }
+    client.dispose();
+  }
+  codexClientPool.clear();
 }
 
 /**

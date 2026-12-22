@@ -307,36 +307,50 @@ export function extractOutboundLocalFiles(
   const candidates = [];
   const seen = new Set();
 
-  // Match markdown links `[name](file:///abs/path#L1)` and bare `file:///abs/path`
-  const fileUrlRegex = /file:\/\/(\/[^\s)\]`"'<>]+)/g;
-  let match;
-  while ((match = fileUrlRegex.exec(text)) !== null) {
-    let rawPath = match[1].split('#')[0].split('?')[0];
+  const tryAcceptPath = (rawPathInput) => {
+    if (candidates.length >= maxFiles) return;
+    let rawPath = String(rawPathInput || '').split('#')[0].split('?')[0].trim();
+    if (!rawPath) return;
     try {
       rawPath = decodeURIComponent(rawPath);
     } catch {
       // Keep rawPath as-is if malformed percent-encoding
     }
     const resolved = path.resolve(rawPath);
-    if (seen.has(resolved)) continue;
+    if (seen.has(resolved)) return;
     seen.add(resolved);
 
-    if (BLOCKED_OUTBOUND_PATTERNS.some((re) => re.test(resolved))) continue;
-    if (isPathInside(resolved, inboxDir)) continue;
-    if (!allowedRoots.some((root) => isPathInside(resolved, root))) continue;
+    if (BLOCKED_OUTBOUND_PATTERNS.some((re) => re.test(resolved))) return;
+    if (isPathInside(resolved, inboxDir)) return;
+    if (!allowedRoots.some((root) => isPathInside(resolved, root))) return;
 
     const ext = path.extname(resolved).toLowerCase();
-    if (!AUTO_SEND_EXTS.has(ext)) continue;
+    if (!AUTO_SEND_EXTS.has(ext)) return;
 
     try {
       const stat = fs.statSync(resolved);
-      if (!stat.isFile() || stat.size === 0 || stat.size > MAX_UPLOAD_BYTES) continue;
+      if (!stat.isFile() || stat.size === 0 || stat.size > MAX_UPLOAD_BYTES) return;
       candidates.push(resolved);
     } catch {
-      continue;
+      return;
     }
+  };
 
+  // 1. Match markdown links `[name](file:///abs/path#L1)` and bare `file:///abs/path`
+  const fileUrlRegex = /file:\/\/(\/[^\s)\]`"'<>]+)/g;
+  let match;
+  while ((match = fileUrlRegex.exec(text)) !== null) {
+    tryAcceptPath(match[1]);
     if (candidates.length >= maxFiles) break;
+  }
+
+  // 2. Also match backtick-quoted absolute deliverable paths (e.g. Codex replies `/path/to/report.md`)
+  if (candidates.length < maxFiles) {
+    const backtickPathRegex = /`(\/[^`\r\n]+?\.[a-zA-Z0-9]{1,8})`/g;
+    while ((match = backtickPathRegex.exec(text)) !== null) {
+      tryAcceptPath(match[1]);
+      if (candidates.length >= maxFiles) break;
+    }
   }
 
   return candidates;

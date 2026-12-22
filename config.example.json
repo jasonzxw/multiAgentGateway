@@ -8,6 +8,9 @@
   "model": "flash",
   "stallAlertSeconds": 60,
   "sessionTimeoutMinutes": 15,
+  "coalesceWindowMs": 1500,
+  "retentionDays": 14,
+  "maxLogBytes": 10485760,
   "agents": {
     "defaultAgent": "antigravity",
     "providers": {

@@ -165,6 +165,70 @@ export function extractFinalAssistantReply(
   return extractLatestAssistantReply(conversationId, brainDir, options)?.text || '';
 }
 
+/**
+ * Extract a concise, safe hint of the most recent pending tool/command from transcript.jsonl
+ * so stall alerts tell the user WHAT is waiting for approval (e.g. `run_command: deploy_test.py`).
+ */
+export function extractPendingActivityHint(conversationId, brainDir = DEFAULT_BRAIN_DIR) {
+  if (!conversationId) return '';
+  const compactPath = path.join(
+    brainDir,
+    conversationId,
+    '.system_generated',
+    'logs',
+    'transcript.jsonl',
+  );
+  if (!fs.existsSync(compactPath)) return '';
+  try {
+    const raw = fs.readFileSync(compactPath, 'utf8');
+    const lines = raw.split('\n').filter((l) => l.trim()).slice(-20);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      let entry;
+      try {
+        entry = JSON.parse(lines[i]);
+      } catch {
+        continue;
+      }
+      const stepType = String(entry?.type || '');
+      if (stepType === 'RUN_COMMAND' || entry?.runCommand) {
+        const cmd = entry?.runCommand?.commandLine || entry?.commandLine || entry?.command || '';
+        const summary = entry?.runCommand?.toolSummary || '';
+        const detail = String(summary || cmd).replace(/\s+/g, ' ').trim().slice(0, 100);
+        if (detail) return `终端命令：${detail}`;
+      }
+      if (stepType === 'PLANNER_RESPONSE' && Array.isArray(entry?.plannerResponse?.toolCalls)) {
+        const calls = entry.plannerResponse.toolCalls;
+        const lastCall = calls[calls.length - 1];
+        if (lastCall?.name) {
+          let argHint = '';
+          try {
+            const parsedArgs = typeof lastCall.argumentsJson === 'string'
+              ? JSON.parse(lastCall.argumentsJson)
+              : lastCall.arguments || {};
+            argHint =
+              parsedArgs.toolSummary ||
+              parsedArgs.CommandLine ||
+              parsedArgs.Path ||
+              parsedArgs.Url ||
+              parsedArgs.Role ||
+              '';
+          } catch {
+            argHint = '';
+          }
+          const suffix = argHint ? `（${String(argHint).replace(/\s+/g, ' ').trim().slice(0, 80)}）` : '';
+          return `工具 ${lastCall.name}${suffix}`;
+        }
+      }
+      if (stepType && !['USER_INPUT', 'PLANNER_RESPONSE'].includes(stepType)) {
+        return `步骤 ${stepType}`;
+      }
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
 function getTranscriptMtimeMs(conversationId, brainDir = DEFAULT_BRAIN_DIR) {
   const compactPath = path.join(
     brainDir,
@@ -265,15 +329,17 @@ export async function monitorConversation({
       if (!stallAlertSent && now - lastActivityAt >= stallAlertMs) {
         stallAlertSent = true;
         const waitSec = Math.round((now - lastActivityAt) / 1000);
-        logFn('info', `Conversation ${conversationId} stalled for ${waitSec}s; sending Feishu alert.`);
-        await sendReplyFn(
-          messageId,
-          [
-            `⏳ 「${title}」已超过 ${waitSec} 秒无新进展`,
-            '很可能正在 Antigravity 客户端等待你点击「同意/确认」（或正在执行耗时命令）。',
-            `对话 ID：${conversationId}`,
-          ].join('\n'),
-        );
+        const pendingHint = extractPendingActivityHint(conversationId, brainDir);
+        logFn('info', `Conversation ${conversationId} stalled for ${waitSec}s; sending alert (hint=${pendingHint || 'none'}).`);
+        const alertLines = [
+          `⏳ 「${title}」已超过 ${waitSec} 秒无新进展`,
+          pendingHint
+            ? `当前卡在：${pendingHint}`
+            : '很可能正在 Antigravity 客户端等待你点击「同意/确认」（或正在执行耗时命令）。',
+          '如需中止监控可回复 /stop；如需批准请到客户端点击确认。',
+          `对话 ID：${conversationId}`,
+        ];
+        await sendReplyFn(messageId, alertLines.join('\n'));
       }
       continue;
     }
