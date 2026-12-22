@@ -337,6 +337,7 @@ export async function dispatchChannelMessage({
         {
           lsAddress: runtime.lsAddress,
           csrfToken: runtime.csrfToken,
+          socketPath: runtime.socketPath,
           runtimePath: config.antigravityRuntimePath,
         },
       );

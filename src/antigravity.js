@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -74,17 +75,74 @@ export function resolveAgentApiBin(explicitPath = '') {
 }
 
 /**
- * Send a follow-up user message directly into an existing Antigravity conversation
- * using `agentapi send-message --as-user`, injecting the latest probe runtime env.
+ * Relay a follow-up user message through the genuine Antigravity Sidecar probe's
+ * chmod-600 Unix domain socket so `agentapi send-message --as-user` runs natively
+ * inside the Sidecar process.
+ */
+export function sendMessageViaProbeSocket({ socketPath, conversationId, content, model = '', timeoutMs = 35_000 }) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify({ conversationId, content: String(content), model });
+    const req = http.request(
+      {
+        socketPath,
+        path: '/send-message',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(body),
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8').trim();
+          let data = null;
+          try {
+            data = raw ? JSON.parse(raw) : null;
+          } catch {
+            data = { raw };
+          }
+          if (res.statusCode >= 200 && res.statusCode < 300 && data?.ok) {
+            resolve({
+              ok: true,
+              stdout: String(data.stdout || ''),
+              stderr: String(data.stderr || ''),
+            });
+          } else {
+            reject(new Error(data?.error || `Sidecar probe /send-message 失败 (HTTP ${res.statusCode}): ${raw}`));
+          }
+        });
+      },
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error('Sidecar probe /send-message 超时'));
+    });
+    req.on('error', (err) => {
+      reject(new Error(`连接 Sidecar probe Socket 失败: ${err?.message || err}`));
+    });
+
+    req.write(body);
+    req.end();
+  });
+}
+
+/**
+ * Send a follow-up user message directly into an existing Antigravity conversation.
+ * Prefers relaying via the genuine Sidecar probe Unix socket (required by `agentapi --as-user`),
+ * falling back to direct `agentapi` invocation when running inside a Sidecar or mocked in tests.
  */
 export async function sendMessageToConversation(
   { conversationId, content, model = '' },
   {
     agentApiBin = '',
-    execFileImpl = execFileAsync,
+    execFileImpl = null,
     env = process.env,
     lsAddress = '',
     csrfToken = '',
+    socketPath = '',
     runtimePath,
     runtimeResolver = resolveAntigravityRuntime,
   } = {},
@@ -97,12 +155,24 @@ export async function sendMessageToConversation(
   }
 
   const runtime = runtimeResolver({ lsAddress, csrfToken, runtimePath, env });
+  const effectiveSocket = String(socketPath || runtime.socketPath || '').trim();
+
+  if (!execFileImpl && effectiveSocket && fs.existsSync(effectiveSocket)) {
+    return sendMessageViaProbeSocket({
+      socketPath: effectiveSocket,
+      conversationId,
+      content: String(content),
+      model,
+    });
+  }
+
   const childEnv = { ...env };
   if (runtime.online) {
     childEnv.ANTIGRAVITY_LS_ADDRESS = runtime.lsAddress;
     childEnv.ANTIGRAVITY_CSRF_TOKEN = runtime.csrfToken;
   }
 
+  const runner = execFileImpl || execFileAsync;
   const bin = resolveAgentApiBin(agentApiBin);
   const args = ['send-message', '--as-user'];
   if (model) {
@@ -111,7 +181,7 @@ export async function sendMessageToConversation(
   args.push(conversationId, String(content));
 
   try {
-    const { stdout, stderr } = await execFileImpl(bin, args, {
+    const { stdout, stderr } = await runner(bin, args, {
       env: childEnv,
       timeout: 30_000,
       maxBuffer: 1024 * 1024,

@@ -48,6 +48,7 @@ export function resolveAntigravityRuntime({
       source: 'explicit',
       lsAddress: explicitAddr,
       csrfToken: explicitCsrf,
+      socketPath: '',
       pid: 0,
       updatedAt: nowFn(),
       reason: '',
@@ -61,6 +62,7 @@ export function resolveAntigravityRuntime({
       const status = String(parsed?.status || '').trim().toLowerCase();
       const fileAddr = String(parsed?.lsAddress || '').trim();
       const fileCsrf = String(parsed?.csrfToken || '').trim();
+      const socketPath = String(parsed?.socketPath || '').trim();
       const pid = Number(parsed?.pid || 0);
       const updatedAt = Number(parsed?.updatedAt || 0);
       const ageMs = updatedAt > 0 ? nowFn() - updatedAt : Infinity;
@@ -79,6 +81,7 @@ export function resolveAntigravityRuntime({
           source: 'probe',
           lsAddress: fileAddr,
           csrfToken: fileCsrf,
+          socketPath,
           pid,
           updatedAt,
           reason: '',
@@ -97,6 +100,7 @@ export function resolveAntigravityRuntime({
       source: 'env',
       lsAddress: envAddr,
       csrfToken: envCsrf,
+      socketPath: '',
       pid: process.pid,
       updatedAt: nowFn(),
       reason: '',
@@ -108,6 +112,7 @@ export function resolveAntigravityRuntime({
     source: 'none',
     lsAddress: '',
     csrfToken: '',
+    socketPath: '',
     pid: 0,
     updatedAt: 0,
     reason: fileReason,

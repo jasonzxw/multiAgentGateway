@@ -11,35 +11,61 @@ import { dispatchChannelMessage } from '../src/dispatcher.js';
 import { SessionStore } from '../src/session.js';
 import { buildAgentRegistry, BUNDLED_CHATGPT_CODEX_BIN } from '../src/agents.js';
 
-test('antigravity-probe publishes online runtime file (chmod 600) and marks offline on stop', () => {
+test('antigravity-probe publishes online runtime file (chmod 600), relays /send-message over Unix socket, and cleans up on stop', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-probe-test-'));
   const runtimePath = path.join(tmpDir, 'antigravity-runtime.json');
+  const socketPath = path.join(tmpDir, 'probe.sock');
+  const seenCalls = [];
   try {
     const probe = startProbe({
       runtimePath,
+      socketPath,
       env: {
         ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:54321',
         ANTIGRAVITY_CSRF_TOKEN: 'csrf_probe_token_1',
+        ANTIGRAVITY_SIDECAR_MARKER: 'genuine-sidecar',
       },
       heartbeatMs: 60_000,
       pid: process.pid,
+      execFileImpl: async (bin, args, opts) => {
+        seenCalls.push({ bin, args, marker: opts.env?.ANTIGRAVITY_SIDECAR_MARKER });
+        return { stdout: 'relayed ok', stderr: '' };
+      },
       log: () => {},
     });
+
+    // Wait briefly for Unix socket bind
+    await new Promise((r) => setTimeout(r, 30));
 
     const online = resolveAntigravityRuntime({ runtimePath });
     assert.equal(online.online, true);
     assert.equal(online.source, 'probe');
     assert.equal(online.lsAddress, '127.0.0.1:54321');
     assert.equal(online.csrfToken, 'csrf_probe_token_1');
+    assert.equal(online.socketPath, socketPath);
     assert.equal(online.pid, process.pid);
 
     const mode = fs.statSync(runtimePath).mode & 0o777;
     assert.equal(mode, 0o600);
+    const sockMode = fs.statSync(socketPath).mode & 0o777;
+    assert.equal(sockMode, 0o600);
+
+    // Relay sendMessageToConversation over the probe Unix socket!
+    const relayRes = await sendMessageToConversation(
+      { conversationId: 'conv-42', content: '确认继续', model: 'flash' },
+      { runtimePath },
+    );
+    assert.equal(relayRes.ok, true);
+    assert.equal(relayRes.stdout, 'relayed ok');
+    assert.equal(seenCalls.length, 1);
+    assert.deepEqual(seenCalls[0].args, ['send-message', '--as-user', '--model=flash', 'conv-42', '确认继续']);
+    assert.equal(seenCalls[0].marker, 'genuine-sidecar');
 
     probe.stop('test');
     const offline = resolveAntigravityRuntime({ runtimePath, env: {} });
     assert.equal(offline.online, false);
     assert.equal(offline.reason, 'probe_offline');
+    assert.equal(fs.existsSync(socketPath), false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -88,6 +114,7 @@ test('antigravity client dynamically injects probe credentials into HTTP and age
   const runtimePath = path.join(tmpDir, 'antigravity-runtime.json');
   const probe = startProbe({
     runtimePath,
+    socketPath: '',
     env: {
       ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:61234',
       ANTIGRAVITY_CSRF_TOKEN: 'csrf_dynamic_xyz',
