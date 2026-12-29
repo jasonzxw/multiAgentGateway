@@ -554,13 +554,13 @@ export function buildConversationPayload({
     sections.push(`【来自${channelLabel}私聊的任务指令】`, '', cleanText);
   }
 
+  sections.push('', '---', `【${channelLabel}回传说明】`);
+
+  if (!isTelegram && !isWeixin && messageId) {
+    sections.push(`- message_id: ${messageId}`);
+  }
+
   sections.push(
-    '',
-    '---',
-    `【${channelLabel}回传说明】`,
-    `- message_id: ${messageId}`,
-    `- chat_id: ${chatId}`,
-    `- sender_id: ${openId}`,
     `- 你只需正常完成任务，并在本轮最终回复里写出简洁清晰的结论（改动文件、关键结果、或阻塞原因）；Sidecar 会在本轮对话结束后自动把你的最终回复发回${channelLabel}（全程不触发联网审批弹窗）。`,
   );
 

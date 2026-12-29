@@ -108,8 +108,40 @@ test('buildConversationPayload constructs expected CreateConversation request', 
   assert.equal(payload.model, 'flash');
   assert.deepEqual(payload.tags, ['feishu']);
   assert.equal(payload.title, '飞书: 检查 backend 目录 git status 并告诉我结果');
-  assert.match(payload.prompt[0].text, /om_msg_1/);
+  assert.match(payload.prompt[0].text, /message_id: om_msg_1/);
+  assert.doesNotMatch(payload.prompt[0].text, /chat_id:/);
+  assert.doesNotMatch(payload.prompt[0].text, /sender_id:/);
+  assert.match(payload.prompt[0].text, /Sidecar 会在本轮对话结束后自动把你的最终回复发回飞书/);
   assert.match(payload.prompt[0].text, /\/abs\/reply\.mjs/);
+});
+
+test('buildConversationPayload hides routing IDs for weixin and telegram while keeping auto-reply guidance', () => {
+  for (const [channel, label] of [
+    ['weixin', '微信'],
+    ['telegram', 'Telegram'],
+  ]) {
+    const payload = buildConversationPayload({
+      text: '查一下状态',
+      chatId: 'chat_123',
+      messageId: 'msg_456',
+      openId: 'user_789',
+      projectId: 'proj-123',
+      model: 'flash',
+      replyScriptPath: '/abs/reply.mjs',
+      channel,
+    });
+
+    const promptText = payload.prompt[0].text;
+    assert.doesNotMatch(promptText, /message_id:/);
+    assert.doesNotMatch(promptText, /chat_id:/);
+    assert.doesNotMatch(promptText, /sender_id:/);
+    assert.doesNotMatch(promptText, /msg_456|chat_123|user_789/);
+    assert.doesNotMatch(promptText, /\/abs\/reply\.mjs/);
+    assert.match(
+      promptText,
+      new RegExp(`Sidecar 会在本轮对话结束后自动把你的最终回复发回${label}`),
+    );
+  }
 });
 
 test('createConversation sends exact Connect headers and JSON body', async () => {
