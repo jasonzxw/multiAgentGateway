@@ -14,15 +14,30 @@
   "agents": {
     "defaultAgent": "antigravity",
     "providers": {
+      "acp": {
+        "enabled": true,
+        "label": "Antigravity ACP",
+        "mode": "auto",
+        "sandbox": "workspace-write",
+        "aliases": ["acp", "agy-acp", "antigravity-acp"],
+        "timeoutSeconds": 600
+      },
       "codex": {
         "enabled": true,
         "label": "ChatGPT / Codex",
         "mode": "app-server",
         "sandbox": "workspace-write",
+        "approvalPolicy": "on-request",
         "aliases": ["codex", "gpt", "chatgpt"],
         "timeoutSeconds": 600
       }
     }
+  },
+  "approvals": {
+    "enabled": true,
+    "ttlSeconds": 180,
+    "maxAttempts": 3,
+    "allowAutoAllowReadOnly": true
   },
   "a2a": {
     "enabled": true,

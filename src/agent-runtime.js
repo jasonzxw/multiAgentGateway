@@ -9,6 +9,108 @@ import { resolveAgentByName, runExternalAgent } from './agents.js';
 import { getMaxTranscriptStepIndex, waitForAntigravityTurn } from './monitor.js';
 import { resolveAntigravityRuntime } from './runtime.js';
 
+const PERMISSION_LEVEL_RANK = Object.freeze({
+  'read-only': 0,
+  'workspace-write': 1,
+  'external-write': 2,
+});
+
+function normalizePermissionLevel(level, fallback = 'read-only') {
+  const clean = String(level || '').trim().toLowerCase();
+  if (clean === 'external-write' || clean === 'external') return 'external-write';
+  if (clean === 'workspace-write' || clean === 'write') return 'workspace-write';
+  if (clean === 'read-only' || clean === 'readonly') return 'read-only';
+  return fallback;
+}
+
+/**
+ * Five-dimensional permission intersection:
+ * effective = sourcePermissions ∩ userGrant ∩ taskCeiling ∩ runtimeCapabilities ∩ toolPolicy.
+ * Guarantees that runtime switching, fallback, or A2A delegation can NEVER escalate privileges.
+ */
+export function computeEffectivePermissions({
+  source = 'user',
+  allowA2aWorkspaceWrite = false,
+  userGrant = 'workspace-write',
+  taskCeiling = 'workspace-write',
+  runtimeCapabilities = 'workspace-write',
+  toolPolicy = 'workspace-write',
+} = {}) {
+  const cleanSource = String(source || 'user').trim().toLowerCase();
+  const isA2a = cleanSource === 'agent' || cleanSource === 'a2a';
+  const sourceCap = isA2a
+    ? allowA2aWorkspaceWrite
+      ? 'workspace-write'
+      : 'read-only'
+    : 'external-write';
+
+  const dimensions = [
+    sourceCap,
+    normalizePermissionLevel(userGrant, 'read-only'),
+    normalizePermissionLevel(taskCeiling, 'read-only'),
+    normalizePermissionLevel(runtimeCapabilities, 'read-only'),
+    normalizePermissionLevel(toolPolicy, 'read-only'),
+  ];
+
+  let minRank = PERMISSION_LEVEL_RANK['external-write'];
+  let effectiveLevel = 'external-write';
+  for (const dim of dimensions) {
+    const rank = PERMISSION_LEVEL_RANK[dim] ?? 0;
+    if (rank < minRank) {
+      minRank = rank;
+      effectiveLevel = dim;
+    }
+  }
+
+  return {
+    effectiveLevel,
+    accessMode: effectiveLevel === 'read-only' ? 'read-only' : 'workspace-write',
+    canRequestRemoteApproval: !isA2a && effectiveLevel !== 'read-only',
+    canCreateBusinessApproval: !isA2a,
+    canReuseHumanApproval: false,
+  };
+}
+
+/**
+ * Guard against privilege escalation during dynamic runtime fallback/routing:
+ * - Never auto-retry on another runtime after an explicit host denial
+ * - Never migrate/replay a task with UNKNOWN external side effects
+ * - Never inherit approvals from a previous runtime connection
+ */
+export function evaluateRuntimeFallback({
+  previousStatus = '',
+  previousReason = '',
+  hadUnknownSideEffect = false,
+  source = 'user',
+} = {}) {
+  if (hadUnknownSideEffect || previousStatus === 'UNKNOWN') {
+    return {
+      allowed: false,
+      inheritPriorApprovals: false,
+      reason: '已产生外部副作用且结果未知（UNKNOWN），禁止自动切换 Runtime 重跑',
+    };
+  }
+  if (
+    previousStatus === 'denied' ||
+    previousStatus === 'policy_blocked' ||
+    previousStatus === 'AUTO_DENIED' ||
+    previousReason === 'host_denied'
+  ) {
+    return {
+      allowed: false,
+      inheritPriorApprovals: false,
+      reason: '原宿主已明确拒绝该动作，禁止自动切换其他执行器绕过安全决策',
+    };
+  }
+  const cleanSource = String(source || 'user').trim().toLowerCase();
+  return {
+    allowed: true,
+    inheritPriorApprovals: false,
+    forcedReadOnly: cleanSource === 'agent' || cleanSource === 'a2a',
+    reason: '允许受控切换（不继承旧连接审批，权限受任务上限交集约束）',
+  };
+}
+
 function normalizeAccessMode(mode, fallback = 'read-only') {
   const clean = String(mode || '').trim().toLowerCase();
   if (clean === 'workspace-write' || clean === 'write') return 'workspace-write';
@@ -104,7 +206,7 @@ export function createAgentRuntime({
         isRole: false,
         role: '',
         defaultAccessMode: provider.sandbox === 'read-only' ? 'read-only' : 'workspace-write',
-        readOnlyEnforcement: provider.type === 'codex' ? 'sandbox' : 'prompt',
+        readOnlyEnforcement: provider.type === 'codex' || provider.type === 'acp' ? 'sandbox' : 'prompt',
         available: Boolean(provider.available),
         online,
         aliases: provider.aliases || [provider.id],
@@ -126,7 +228,7 @@ export function createAgentRuntime({
         isRole: true,
         role: roleCfg.role || roleId,
         defaultAccessMode: normalizeAccessMode(roleCfg.accessMode || roleCfg.permission, 'read-only'),
-        readOnlyEnforcement: provider.type === 'codex' ? 'sandbox' : 'prompt',
+        readOnlyEnforcement: provider.type === 'codex' || provider.type === 'acp' ? 'sandbox' : 'prompt',
         available: Boolean(provider.available),
         online,
         aliases: [roleId],
@@ -222,17 +324,23 @@ export function createAgentRuntime({
       };
     }
 
-    // Enforce participant permission cap: if a role is configured read-only, never escalate to write.
+    // Enforce five-dimensional permission intersection so roles/A2A/tasks NEVER escalate privileges
     const roleMode = participant
       ? normalizeAccessMode(participant.accessMode || participant.permission, 'read-only')
-      : '';
-    let effectiveAccessMode = normalizeAccessMode(
+      : 'workspace-write';
+    const requestedMode = normalizeAccessMode(
       accessMode,
-      source === 'agent' ? (roleMode || 'read-only') : 'workspace-write',
+      source === 'agent' ? (participant ? roleMode : 'read-only') : 'workspace-write',
     );
-    if (roleMode === 'read-only') {
-      effectiveAccessMode = 'read-only';
-    }
+    const intersected = computeEffectivePermissions({
+      source,
+      allowA2aWorkspaceWrite: source === 'agent' && requestedMode === 'workspace-write' && roleMode !== 'read-only',
+      userGrant: requestedMode,
+      taskCeiling: roleMode,
+      runtimeCapabilities: provider.sandbox === 'read-only' ? 'read-only' : 'workspace-write',
+      toolPolicy: 'workspace-write',
+    });
+    const effectiveAccessMode = intersected.accessMode;
 
     const effectivePrompt =
       source === 'agent'

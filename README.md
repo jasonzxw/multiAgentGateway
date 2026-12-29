@@ -306,8 +306,11 @@ npm run mag -- history
 | `/stop`（或 `/cancel`） | 立即中止当前聊天正在监控/执行的任务（含 A2A 协作任务）并释放 Codex 锁 |
 | `/reload` | 优雅重启网关进程（`launchd` 1~3 秒自动拉起，无需触碰 Antigravity） |
 | 直接发消息 / 语音 | 默认发给当前会话 Agent（未切换时为 **Antigravity**）；1.5s 内连发的文字和截图会自动合并成同一轮；微信长按「引用」历史回复可自动跳回旧会话续聊 |
-| `/gpt <任务>` / `/codex <任务>` | 路由到本地 **ChatGPT / Codex**（原线程续聊、桌面端侧边栏可见、支持图片视觉输入与生图/交付物回传） |
-| `/use gpt` / `/use antigravity` | 切换当前聊天窗口默认 Agent |
+| `/acp <任务>` | 路由到本地 **Antigravity CLI ACP**（`agy acp --stdio --sandbox`），支持手机端协议级远程审批与真取消 |
+| `/gpt <任务>` / `/codex <任务>` | 路由到本地 **ChatGPT / Codex**（原线程续聊、桌面端侧边栏可见、支持手机端协议级审批、图片视觉输入与生图回传） |
+| `/y <短码>` / `/n <短码>` / `/c <短码>` | 远程审批快捷指令：本次批准（Allow Once）/ 拒绝继续 / 拒绝并中止本轮（微信直接发送，勿引用；TG/飞书也支持一键按钮） |
+| `/approvals` | 查看当前会话全部待审批清单 |
+| `/use acp` / `/use gpt` / `/use antigravity` | 切换当前聊天窗口默认 Agent |
 | `/agents` | 查看所有可用本地 Agent 及别名 |
 | `/status` | 查看网关 PID、运行时长、当前活跃话题、Antigravity 探针在线状态及各 Agent 就绪情况 |
 | `/new`（或 `/reset`） | 重置当前上下文并恢复默认 Agent（历史命名话题仍保留在 `/ls` 中） |

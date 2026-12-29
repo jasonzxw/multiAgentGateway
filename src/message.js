@@ -129,9 +129,11 @@ export function formatReplyBadge({ agentId = 'antigravity', agentLabel = '', top
   const shortAgent =
     agentId === 'antigravity'
       ? 'AG'
-      : agentId === 'codex'
-        ? 'GPT'
-        : String(agentLabel || agentId || 'Agent').trim();
+      : agentId === 'acp'
+        ? 'ACP'
+        : agentId === 'codex'
+          ? 'GPT'
+          : String(agentLabel || agentId || 'Agent').trim();
   const cleanTopic = String(topic || '').trim();
   return cleanTopic ? `[${shortAgent} · ${cleanTopic}]` : `[${shortAgent}]`;
 }
@@ -168,6 +170,7 @@ export function formatCommandsHelpText(agentRegistry = null) {
     '',
     '【本地 Agent 路由】',
     '- 直接发消息/语音 ：默认走当前会话 Agent（未切换时为 Antigravity）',
+    '- /acp <任务> ：路由给本地 Antigravity ACP（支持手机端原生协议审批与真取消）',
     '- /gpt <任务> 或 /codex <任务> ：路由给本地 ChatGPT / Codex',
     '- /use <agent> ：将当前窗口默认切换为指定 Agent（如 /use gpt、/use antigravity）',
     '- /agent <名称> <任务> ：单次指定任意已配置的本地 Agent',
@@ -187,8 +190,14 @@ export function formatCommandsHelpText(agentRegistry = null) {
     '- /discuss <议题> ：多模型有界讨论并提炼收敛结论',
     '- /ask <agent/角色> <问题> ：单次只读咨询（如 /ask reviewer 检查并发风险）',
     '',
+    '【远程权限审批（飞书 / 微信 / TG 通用）】',
+    '- /y <短码> 或 /approve <短码> ：本次批准指定待审批操作（Allow Once）',
+    '- /n <短码> 或 /reject <短码> ：拒绝该操作并让 Agent 继续调整',
+    '- /c <短码> 或 /cancel <短码> ：拒绝该操作并立即中止本轮',
+    '- /approvals ：查看当前会话全部待审批清单',
+    '',
     '【控制与状态】',
-    '- /stop 或 /cancel ：立即中止当前会话正在执行的任务（含协作任务）',
+    '- /stop 或 /cancel ：立即中止当前会话正在执行的任务（含协作任务与待审批）',
     '- /status ：查看网关 PID、运行时长、Antigravity 探针、A2A 通信与各 Agent 状态',
     '- /reload ：远程平滑重启独立网关（约 1~2 秒恢复，无需重启 Antigravity）',
     '- /order 或 /help ：查看本指令清单',
@@ -225,6 +234,51 @@ export function parseUserCommand(rawText, agentRegistry = null) {
   if (/^\/(?:order|help|commands|指令)$/i.test(trimmed)) {
     return {
       action: 'list_commands',
+      forceNew: false,
+      agent: '',
+      text: '',
+    };
+  }
+
+  if (/^\/(?:approvals|待审批)$/i.test(trimmed)) {
+    return {
+      action: 'list_approvals',
+      forceNew: false,
+      agent: '',
+      text: '',
+    };
+  }
+
+  const approveMatch = trimmed.match(/^\/(?:y|approve)\s+([a-zA-Z0-9_-]{4,32})$/i);
+  if (approveMatch) {
+    return {
+      action: 'approval_decision',
+      decision: 'accept',
+      code: String(approveMatch[1] || '').trim(),
+      forceNew: false,
+      agent: '',
+      text: '',
+    };
+  }
+
+  const rejectMatch = trimmed.match(/^\/(?:n|reject)\s+([a-zA-Z0-9_-]{4,32})$/i);
+  if (rejectMatch) {
+    return {
+      action: 'approval_decision',
+      decision: 'decline',
+      code: String(rejectMatch[1] || '').trim(),
+      forceNew: false,
+      agent: '',
+      text: '',
+    };
+  }
+
+  const cancelApprovalMatch = trimmed.match(/^\/(?:c|cancel)\s+([a-zA-Z0-9_-]{4,32})$/i);
+  if (cancelApprovalMatch) {
+    return {
+      action: 'approval_decision',
+      decision: 'cancel',
+      code: String(cancelApprovalMatch[1] || '').trim(),
       forceNew: false,
       agent: '',
       text: '',

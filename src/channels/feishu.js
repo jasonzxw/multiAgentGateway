@@ -170,6 +170,51 @@ export async function downloadFeishuMedia({ client, messageId, descriptor, inbox
   };
 }
 
+export function buildFeishuApprovalCard(record, summaryText) {
+  const approvalId = String(record?.approvalId || '').trim();
+  const code = String(record?.challengeCode || '').trim();
+  const isHigh = record?.riskLevel === 'high' || record?.riskLevel === 'critical';
+  return {
+    config: { wide_screen_mode: true },
+    header: {
+      template: isHigh ? 'red' : 'orange',
+      title: {
+        tag: 'plain_text',
+        content: `${isHigh ? '🔴 高危待审批' : '🟠 待审批'} [#${code}]`,
+      },
+    },
+    elements: [
+      {
+        tag: 'markdown',
+        content: String(summaryText || ''),
+      },
+      {
+        tag: 'action',
+        actions: [
+          {
+            tag: 'button',
+            type: 'primary',
+            text: { tag: 'plain_text', content: '✅ 本次允许' },
+            value: { type: 'approval', approvalId, decision: 'accept' },
+          },
+          {
+            tag: 'button',
+            type: 'default',
+            text: { tag: 'plain_text', content: '❌ 拒绝' },
+            value: { type: 'approval', approvalId, decision: 'decline' },
+          },
+          {
+            tag: 'button',
+            type: 'danger',
+            text: { tag: 'plain_text', content: '🛑 中止本轮' },
+            value: { type: 'approval', approvalId, decision: 'cancel' },
+          },
+        ],
+      },
+    ],
+  };
+}
+
 async function replyFeishuText(client, messageId, text, log) {
   try {
     const res = await client.im.message.reply({
@@ -186,11 +231,29 @@ async function replyFeishuText(client, messageId, text, log) {
   }
 }
 
+async function replyFeishuApprovalCard(client, messageId, record, summaryText, log) {
+  try {
+    const card = buildFeishuApprovalCard(record, summaryText);
+    const res = await client.im.message.reply({
+      path: { message_id: messageId },
+      data: {
+        msg_type: 'interactive',
+        content: JSON.stringify(card),
+      },
+    });
+    return res?.data?.message_id || '';
+  } catch (err) {
+    log('warn', `[feishu] Interactive approval card failed, falling back to text:`, err?.message || String(err));
+    return replyFeishuText(client, messageId, summaryText, log);
+  }
+}
+
 export function startFeishuChannel({
   getConfig,
   getSessionStore,
   activeWatchers,
   communication = null,
+  approvalBroker = null,
   onReloadRequested = null,
   log,
 }) {
@@ -238,12 +301,18 @@ export function startFeishuChannel({
         rawMessageId: last.messageId,
         senderId: last.openId,
         text: mergedText,
-        replyFn: (replyTextBody) => replyFeishuText(client, last.messageId, replyTextBody, log),
+        replyFn: (replyTextBody, options = {}) => {
+          if (options?.kind === 'approval' && options?.record) {
+            return replyFeishuApprovalCard(client, last.messageId, options.record, replyTextBody, log);
+          }
+          return replyFeishuText(client, last.messageId, replyTextBody, log);
+        },
         config: freshConfig,
         getConfig,
         sessions,
         activeWatchers,
         communication,
+        approvalBroker,
         onReloadRequested,
         log,
       });
@@ -364,6 +433,36 @@ export function startFeishuChannel({
       void handleIncomingEvent(data).catch((err) => {
         log('error', '[feishu] Unhandled error in handleIncomingEvent:', err?.message || String(err));
       });
+    },
+    'card.action.trigger': async (data) => {
+      const config = getConfig();
+      const openId = String(data?.operator?.open_id || '').trim();
+      const chatId = String(data?.context?.open_chat_id || '').trim();
+      const val = data?.action?.value || {};
+      if (!openId || !Array.isArray(config.allowedOpenIds) || !config.allowedOpenIds.includes(openId)) {
+        return { toast: { type: 'error', content: '未授权的操作人' } };
+      }
+      if (val?.type !== 'approval' || !val?.approvalId || !approvalBroker) {
+        return { toast: { type: 'info', content: '无效或未启用的审批动作' } };
+      }
+      const res = approvalBroker.resolveApproval({
+        approvalId: String(val.approvalId),
+        decision: String(val.decision || 'decline'),
+        actor: {
+          userId: openId,
+          channel: 'feishu',
+          chatKey: chatId,
+          source: 'user',
+          isQuoted: false,
+          isDirectUserMessage: true,
+        },
+      });
+      return {
+        toast: {
+          type: res.ok ? 'success' : 'warning',
+          content: res.message || (res.ok ? '已处理' : '处理失败'),
+        },
+      };
     },
   });
 

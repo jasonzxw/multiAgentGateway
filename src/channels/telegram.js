@@ -25,6 +25,22 @@ export const TELEGRAM_QUICK_BUTTONS = {
   ],
 };
 
+/**
+ * Out-of-band approval keyboard strictly separated from normal dialogue quick buttons.
+ */
+export function buildTelegramApprovalButtons(approvalId) {
+  const id = String(approvalId || '').trim();
+  return {
+    inline_keyboard: [
+      [
+        { text: '✅ 本次允许', callback_data: `apr:${id}:allow` },
+        { text: '❌ 拒绝', callback_data: `apr:${id}:deny` },
+        { text: '🛑 中止本轮', callback_data: `apr:${id}:cancel` },
+      ],
+    ],
+  };
+}
+
 export function isTelegramConfigured(config) {
   const tg = config?.telegram;
   return Boolean(tg?.enabled && tg?.botToken && tg.botToken.includes(':'));
@@ -112,6 +128,20 @@ export function extractTelegramInput(update) {
     const chatId = msg?.chat?.id !== undefined ? String(msg.chat.id) : '';
     const sourceMsgId = msg?.message_id !== undefined ? String(msg.message_id) : '';
     const parentMessageKey = chatId && sourceMsgId ? `tg:${chatId}:${sourceMsgId}` : '';
+
+    const aprMatch = data.match(/^apr:([^:]+):(allow|deny|cancel)$/);
+    if (aprMatch) {
+      return {
+        ok: true,
+        isApprovalCallback: true,
+        approvalId: String(aprMatch[1] || '').trim(),
+        decision: aprMatch[2] === 'allow' ? 'accept' : aprMatch[2] === 'cancel' ? 'cancel' : 'decline',
+        text: '',
+        parentMessageKey,
+        replyToMessageId: sourceMsgId,
+        isStart: false,
+      };
+    }
 
     if (data === 'quick:confirm') {
       return {
@@ -361,6 +391,7 @@ export function startTelegramChannel({
   getSessionStore,
   activeWatchers,
   communication = null,
+  approvalBroker = null,
   onReloadRequested = null,
   log,
   fetchImpl = fetch,
@@ -416,12 +447,18 @@ export function startTelegramChannel({
         senderId: last.userId,
         text: mergedText,
         replyFn: async (replyTextBody, options = {}) => {
+          const replyMarkup =
+            options.kind === 'approval' && options.approvalId
+              ? buildTelegramApprovalButtons(options.approvalId)
+              : options.kind === 'result'
+                ? TELEGRAM_QUICK_BUTTONS
+                : null;
           const sentKey = await safeReply({
             tgConfig: freshTg,
             chatId: last.chatId,
             replyToMessageId: last.replyToMessageId,
             text: replyTextBody,
-            replyMarkup: options.kind === 'result' ? TELEGRAM_QUICK_BUTTONS : null,
+            replyMarkup,
           });
 
           if (options?.kind === 'result') {
@@ -464,6 +501,7 @@ export function startTelegramChannel({
         sessions,
         activeWatchers,
         communication,
+        approvalBroker,
         onReloadRequested,
         log,
       });
@@ -528,6 +566,39 @@ export function startTelegramChannel({
 
     const mediaDesc = !access.isCallback ? extractTelegramMediaDescriptor(update) : null;
     const extracted = extractTelegramInput(update);
+
+    // Out-of-band approval callback bypasses text coalescer and dialogue flow completely!
+    if (extracted.ok && extracted.isApprovalCallback) {
+      const chatKey = `tg:${access.chatId}`;
+      if (!approvalBroker) {
+        await safeReply({
+          tgConfig,
+          chatId: access.chatId,
+          replyToMessageId: access.messageId,
+          text: '⚠️ 当前未启用远程审批服务。',
+        });
+        return;
+      }
+      const res = approvalBroker.resolveApproval({
+        approvalId: extracted.approvalId,
+        decision: extracted.decision,
+        actor: {
+          userId: String(access.userId || ''),
+          channel: 'telegram',
+          chatKey,
+          source: 'user',
+          isQuoted: false,
+          isDirectUserMessage: true,
+        },
+      });
+      await safeReply({
+        tgConfig,
+        chatId: access.chatId,
+        replyToMessageId: access.messageId,
+        text: res.message,
+      });
+      return;
+    }
 
     if (extracted.ok && extracted.isStart) {
       await safeReply({

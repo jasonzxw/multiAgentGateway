@@ -2,7 +2,8 @@ import path from 'node:path';
 import { GATEWAY_DIR, createConfigReloader } from './config.js';
 import { SessionStore } from './session.js';
 import { resolveAntigravityRuntime } from './runtime.js';
-import { disposeAllCodexClients } from './agents.js';
+import { disposeAllAcpClients, disposeAllCodexClients } from './agents.js';
+import { createApprovalBroker, createApprovalStore } from './approvals/index.js';
 import { initGatewayCommunication } from './communication.js';
 import { startHousekeeping } from './housekeeping.js';
 import { createCrossChannelNotifier } from './notifier.js';
@@ -99,6 +100,17 @@ async function main() {
   let commHandle = null;
   let shuttingDown = false;
 
+  const approvalBroker =
+    config.approvals?.enabled !== false
+      ? createApprovalBroker({
+          store: createApprovalStore({ filePath: config.approvals?.storagePath }),
+          defaultTtlMs: (config.approvals?.ttlSeconds || 180) * 1000,
+          maxAttempts: config.approvals?.maxAttempts || 3,
+          allowAutoAllowReadOnly: config.approvals?.allowAutoAllowReadOnly !== false,
+          log,
+        })
+      : null;
+
   let communication = null;
   if (enableA2a) {
     commHandle = initGatewayCommunication({ getConfig, log, startServer: true });
@@ -170,6 +182,11 @@ async function main() {
     } catch {
       // ignore
     }
+    try {
+      await disposeAllAcpClients();
+    } catch {
+      // ignore
+    }
     process.exit(0);
   }
 
@@ -187,6 +204,7 @@ async function main() {
       getSessionStore,
       activeWatchers,
       communication,
+      approvalBroker,
       onReloadRequested,
       log,
     });
@@ -197,6 +215,7 @@ async function main() {
       getSessionStore,
       activeWatchers,
       communication,
+      approvalBroker,
       onReloadRequested,
       log,
     });
@@ -207,6 +226,7 @@ async function main() {
       getSessionStore,
       activeWatchers,
       communication,
+      approvalBroker,
       onReloadRequested,
       notifier,
       log,

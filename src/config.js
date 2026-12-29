@@ -280,6 +280,26 @@ export function loadConfig({
     ...(fileA2a.participants && typeof fileA2a.participants === 'object' ? fileA2a.participants : {}),
   };
 
+  const fileApprovals = fileConfig.approvals && typeof fileConfig.approvals === 'object'
+    ? fileConfig.approvals
+    : {};
+  const approvalTtlRaw = Number(env.GATEWAY_APPROVAL_TTL_SECONDS || fileApprovals.ttlSeconds || 180);
+  const approvalTtlSeconds = Number.isFinite(approvalTtlRaw) && approvalTtlRaw >= 15 ? approvalTtlRaw : 180;
+  const approvalMaxAttemptsRaw = Number(fileApprovals.maxAttempts || 3);
+  const approvalMaxAttempts =
+    Number.isFinite(approvalMaxAttemptsRaw) && approvalMaxAttemptsRaw >= 1
+      ? Math.min(Math.floor(approvalMaxAttemptsRaw), 10)
+      : 3;
+  const approvalStoragePath = (
+    env.GATEWAY_APPROVAL_STORAGE_PATH ||
+    fileApprovals.storagePath ||
+    path.join(DATA_DIR, 'approvals.jsonl')
+  ).trim();
+  const allowAutoAllowReadOnly =
+    fileApprovals.allowAutoAllowReadOnly !== undefined
+      ? Boolean(fileApprovals.allowAutoAllowReadOnly)
+      : true;
+
   return {
     configPath,
     dataDir: DATA_DIR,
@@ -301,6 +321,13 @@ export function loadConfig({
     feishuInboxDir,
     telegramInboxDir,
     agents,
+    approvals: {
+      enabled: fileApprovals.enabled !== false,
+      ttlSeconds: approvalTtlSeconds,
+      maxAttempts: approvalMaxAttempts,
+      allowAutoAllowReadOnly,
+      storagePath: approvalStoragePath,
+    },
     a2a: {
       enabled: a2aEnabled,
       socketPath: a2aSocketPath,

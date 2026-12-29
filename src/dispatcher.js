@@ -80,6 +80,7 @@ export async function dispatchChannelMessage({
   parentMessageKey = '',
   rootMessageKey = '',
   quotedText = '',
+  isQuoted = false,
   rawChatId,
   rawMessageId,
   senderId,
@@ -90,6 +91,7 @@ export async function dispatchChannelMessage({
   sessions,
   activeWatchers,
   communication = null,
+  approvalBroker = null,
   onReloadRequested = null,
   log = () => {},
   deps = {},
@@ -116,8 +118,64 @@ export async function dispatchChannelMessage({
     return { status: 'commands_listed' };
   }
 
+  if (cmd.action === 'list_approvals') {
+    if (!approvalBroker) {
+      await replyFn('ℹ️ 当前未启用远程审批服务。', { kind: 'system' });
+      return { status: 'approvals_unavailable' };
+    }
+    const list = approvalBroker.listPending({
+      ownerUserId: String(senderId || ''),
+      channel,
+      chatKey,
+    });
+    if (list.length === 0) {
+      await replyFn('✅ 当前会话没有待审批的操作。', { kind: 'system' });
+      return { status: 'approvals_listed', count: 0 };
+    }
+    const now = Date.now();
+    const lines = [`📋 当前待审批列表（共 ${list.length} 项）：`];
+    for (const item of list) {
+      const ttl = Math.max(0, Math.ceil(((item.expiresAt || now) - now) / 1000));
+      const summary = item.command || item.target || item.permissionsSummary || item.toolName || item.actionType;
+      lines.push(`- [#${item.challengeCode}] ${item.actionType}：${String(summary).slice(0, 80)}（剩余 ${ttl}s）`);
+    }
+    lines.push('', '回复 /y <短码> 本次允许，/n <短码> 拒绝继续，/c <短码> 拒绝并中止。');
+    await replyFn(lines.join('\n'), { kind: 'system' });
+    return { status: 'approvals_listed', count: list.length };
+  }
+
+  if (cmd.action === 'approval_decision') {
+    if (!approvalBroker) {
+      await replyFn('⚠️ 当前未启用远程审批服务。', { kind: 'error' });
+      return { status: 'approvals_unavailable' };
+    }
+    const isCodeLike = !String(cmd.code || '').startsWith('apr_');
+    const res = approvalBroker.resolveApproval({
+      approvalId: isCodeLike ? '' : cmd.code,
+      code: isCodeLike ? cmd.code : '',
+      decision: cmd.decision,
+      actor: {
+        userId: String(senderId || ''),
+        channel,
+        chatKey,
+        source: 'user',
+        isQuoted: Boolean(isQuoted || quotedText),
+      },
+    });
+    await replyFn(res.message, { kind: res.ok ? 'system' : 'error' });
+    return {
+      status: res.ok ? 'approval_resolved' : 'approval_rejected',
+      ok: res.ok,
+      reason: res.reason || '',
+      decision: res.decision || cmd.decision,
+    };
+  }
+
   if (cmd.action === 'stop') {
     let abortedCount = 0;
+    const cancelledApprovals = approvalBroker
+      ? approvalBroker.cancelForTask(chatKey, 'user_stop_command')
+      : 0;
     const latestTid = chatKey ? sessions.state?.chatLatest?.[chatKey] : '';
     const latestThread = latestTid ? sessions.state?.threads?.[latestTid] : null;
     const candidateKeys = new Set();
@@ -144,13 +202,15 @@ export async function dispatchChannelMessage({
     if (latestThread?.agent === 'codex' && latestThread?.agentSessionId) {
       void releaseCodexThread(latestThread.agentSessionId);
     }
+    const stopNote =
+      cancelledApprovals > 0 ? `（同时撤销 ${cancelledApprovals} 项待审批）` : '';
     await replyFn(
-      abortedCount > 0
-        ? `🛑 已中止当前会话正在执行的 ${abortedCount} 个任务。`
+      abortedCount > 0 || cancelledApprovals > 0
+        ? `🛑 已中止当前会话正在执行的 ${abortedCount} 个任务${stopNote}。`
         : 'ℹ️ 当前会话没有正在运行中的任务。',
       { kind: 'system' },
     );
-    return { status: 'stopped', abortedCount };
+    return { status: 'stopped', abortedCount, cancelledApprovals };
   }
 
   if (cmd.action === 'reload') {
@@ -330,13 +390,17 @@ export async function dispatchChannelMessage({
       ? `✅ 在线（来源: ${rt.source}, addr: ${rt.lsAddress}）`
       : `⚪ 离线（${rt.reason}，发 /gpt 仍可正常使用本地 ChatGPT/Codex）`;
     const codexStatus = agentRegistry.providers.codex?.available ? '✅ 就绪' : '⚠️ 未检测到 CLI';
+    const acpStatus = agentRegistry.providers.acp?.available ? '✅ 就绪（支持手机端协议审批）' : '⚪ 未安装 agy CLI';
+    const pendingApprovalsCount = approvalBroker ? approvalBroker.listPending({ chatKey }).length : 0;
     const statusLines = [
       '📡 Multi-Agent Gateway 运行状态',
       `- 网关进程 PID：${process.pid}（运行 ${Math.floor(process.uptime())} 秒）`,
       `- 当前会话 Agent：${activeId}（默认：${agentRegistry.defaultAgent}）`,
       `- 当前活跃话题：${activeTopic}`,
       `- Antigravity 探针：${agStatus}`,
+      `- Antigravity ACP：${acpStatus}`,
       `- ChatGPT / Codex：${codexStatus}`,
+      `- 远程审批中枢：${approvalBroker ? `✅ 已启用（当前待审批 ${pendingApprovalsCount} 项）` : '⚪ 未启用'}`,
       `- Agent 间通信 (A2A)：${communication ? `✅ 已启用（${config.a2a?.socketPath || 'in-process'}）` : '⚪ 未启用'}`,
       `- 工作目录：${config.workspaceDir || process.cwd()}`,
     ];
@@ -592,6 +656,29 @@ export async function dispatchChannelMessage({
           return { disabled: false, liveAgent, effectiveSessionId };
         };
 
+        const approvalContext = approvalBroker
+          ? {
+              approvalBroker,
+              ownerUserId: String(senderId || ''),
+              channel,
+              chatKey,
+              taskKey: chatKey,
+              source: 'user',
+              workspaceDir: config.workspaceDir || process.cwd(),
+              sendPromptFn: async (rec, promptText) => {
+                const sent = await replyFn(promptText, {
+                  kind: 'approval',
+                  approvalId: rec.approvalId,
+                  record: rec,
+                  agent: targetAgent.id,
+                  topic: thread.topic,
+                  threadId: thread.id,
+                });
+                return sent !== false;
+              },
+            }
+          : null;
+
         const invokeExternal = () => {
           const { disabled, liveAgent, effectiveSessionId } = resolveLiveExternal();
           if (disabled) {
@@ -603,6 +690,7 @@ export async function dispatchChannelMessage({
             priorThread,
             channel,
             signal: controller.signal,
+            approvalContext,
           });
         };
         const preCheck = resolveLiveExternal();
@@ -860,6 +948,10 @@ export async function dispatchChannelMessage({
       messageId: messageKey,
       title: titleForMonitor,
       minStepIndex,
+      workspaceDir: config.workspaceDir || '',
+      getPendingApprovalsFn: approvalBroker
+        ? () => approvalBroker.listPending({ taskKey: chatKey })
+        : null,
       signal: controller.signal,
       stallAlertMs: config.stallAlertSeconds * 1000,
       getConversationFn: (id) => {

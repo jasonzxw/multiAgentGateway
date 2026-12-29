@@ -5,6 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 
+import {
+  DEFAULT_AGY_BIN,
+  disposeAllAcpClients,
+  resolveAgyBinary,
+  runAgyAcpAgent,
+} from './acp.js';
+
 export const BUNDLED_CHATGPT_CODEX_BIN =
   '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
 
@@ -68,6 +75,11 @@ export function buildAgentRegistry(agentsConfig = {}, { workspaceDir = process.c
     : {};
   const codexBin = resolveCodexBinary(codexUser.bin || '', { existsFn, findInPathFn });
 
+  const acpUser = userProviders.acp && typeof userProviders.acp === 'object'
+    ? userProviders.acp
+    : {};
+  const acpBin = resolveAgyBinary(acpUser.bin || '', { existsFn, findInPathFn });
+
   const providers = {
     antigravity: {
       id: 'antigravity',
@@ -78,6 +90,24 @@ export function buildAgentRegistry(agentsConfig = {}, { workspaceDir = process.c
       aliases: ['antigravity', 'agy', 'ag'],
       description: '默认引擎（直连 Antigravity 客户端原会话）',
     },
+    acp: {
+      id: 'acp',
+      label: String(acpUser.label || 'Antigravity ACP').trim(),
+      type: 'acp',
+      enabled: acpUser.enabled !== undefined ? Boolean(acpUser.enabled) : true,
+      available: Boolean(acpBin && existsFn(acpBin)),
+      bin: acpBin || DEFAULT_AGY_BIN,
+      mode: String(acpUser.mode || 'auto').trim(),
+      sandbox: String(acpUser.sandbox || 'workspace-write').trim(),
+      cwd: String(acpUser.cwd || workspaceDir).trim(),
+      model: String(acpUser.model || '').trim(),
+      timeoutSeconds: Number(acpUser.timeoutSeconds) >= 15 ? Number(acpUser.timeoutSeconds) : 600,
+      extraArgs: Array.isArray(acpUser.extraArgs) ? acpUser.extraArgs.map(String) : [],
+      aliases: Array.isArray(acpUser.aliases) && acpUser.aliases.length > 0
+        ? acpUser.aliases.map((a) => String(a).trim().toLowerCase()).filter(Boolean)
+        : ['acp', 'agy-acp', 'antigravity-acp'],
+      description: `本地 Antigravity CLI ACP（支持手机端原生协议审批，模式: ${String(acpUser.mode || 'auto').trim()}）`,
+    },
     codex: {
       id: 'codex',
       label: String(codexUser.label || 'ChatGPT / Codex').trim(),
@@ -87,6 +117,7 @@ export function buildAgentRegistry(agentsConfig = {}, { workspaceDir = process.c
       bin: codexBin || BUNDLED_CHATGPT_CODEX_BIN,
       mode: String(codexUser.mode || 'app-server').trim(),
       sandbox: String(codexUser.sandbox || 'workspace-write').trim(),
+      approvalPolicy: String(codexUser.approvalPolicy || 'on-request').trim(),
       cwd: String(codexUser.cwd || workspaceDir).trim(),
       model: String(codexUser.model || '').trim(),
       timeoutSeconds: Number(codexUser.timeoutSeconds) >= 15 ? Number(codexUser.timeoutSeconds) : 600,
@@ -100,7 +131,7 @@ export function buildAgentRegistry(agentsConfig = {}, { workspaceDir = process.c
 
   for (const [rawId, cfg] of Object.entries(userProviders)) {
     const id = String(rawId || '').trim().toLowerCase();
-    if (!id || id === 'antigravity' || id === 'codex' || !cfg || typeof cfg !== 'object') {
+    if (!id || id === 'antigravity' || id === 'codex' || id === 'acp' || !cfg || typeof cfg !== 'object') {
       continue;
     }
     const type = String(cfg.type || 'cli').trim().toLowerCase();
@@ -467,6 +498,8 @@ export class CodexAppServerClient {
     this.cwd = cwd;
     this.spawnImpl = spawnImpl;
     this.idleUnsubscribeMs = idleUnsubscribeMs;
+    this.runtimeInstanceId = `codex_${process.pid}_${crypto.randomBytes(3).toString('hex')}`;
+    this.connectionEpoch = 0;
     this.child = null;
     this.initPromise = null;
     this.nextRpcId = 1;
@@ -475,6 +508,7 @@ export class CodexAppServerClient {
     this.activeTurns = new Map();
     this.detachedTurns = new Map();
     this.idleTimers = new Map();
+    this.seenBrokers = new Set();
     this.stderrBuf = '';
   }
 
@@ -483,6 +517,8 @@ export class CodexAppServerClient {
       return this.initPromise;
     }
 
+    this.connectionEpoch += 1;
+    const myEpoch = this.connectionEpoch;
     this.loadedThreads.clear();
     this.pendingRpc.clear();
     this.#clearAllDetachedTurns();
@@ -503,6 +539,13 @@ export class CodexAppServerClient {
     });
 
     const handleFatalExit = (reason) => {
+      for (const broker of this.seenBrokers) {
+        try {
+          broker?.invalidateConnectionEpoch?.(this.runtimeInstanceId, myEpoch, `codex_disconnected: ${reason}`);
+        } catch {
+          // ignore
+        }
+      }
       if (this.child === child) {
         this.child = null;
         this.initPromise = null;
@@ -715,7 +758,7 @@ export class CodexAppServerClient {
       return;
     }
 
-    // RPC response
+    // RPC response to our client request
     if (msg.id !== undefined && !msg.method) {
       const pending = this.pendingRpc.get(msg.id);
       if (pending) {
@@ -730,7 +773,29 @@ export class CodexAppServerClient {
       return;
     }
 
+    // Server-initiated RPC request (e.g. command/file/permissions approval)
+    if (msg.id !== undefined && typeof msg.method === 'string') {
+      void this.#handleServerRequest(msg);
+      return;
+    }
+
     const threadId = String(msg.params?.threadId || '');
+    if (msg.method === 'serverRequest/resolved') {
+      const resolvedReqId = msg.params?.requestId;
+      for (const broker of this.seenBrokers) {
+        try {
+          broker?.markExternalResolved?.({
+            runtimeInstanceId: this.runtimeInstanceId,
+            connectionEpoch: this.connectionEpoch,
+            rpcRequestId: resolvedReqId,
+          });
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+
     if (msg.method === 'turn/completed' && threadId && this.detachedTurns.has(threadId)) {
       this.#resolveDetachedTurns(threadId, msg.params?.turn?.id || '');
     }
@@ -805,12 +870,209 @@ export class CodexAppServerClient {
     }
   }
 
+  #sendServerResponse(epochAtRequest, reqId, result) {
+    if (this.connectionEpoch !== epochAtRequest) return false;
+    if (!this.child || this.child.killed || this.child.exitCode !== null) return false;
+    try {
+      this.sendJson({ id: reqId, result });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  #sendServerError(epochAtRequest, reqId, code, message) {
+    if (this.connectionEpoch !== epochAtRequest) return false;
+    if (!this.child || this.child.killed || this.child.exitCode !== null) return false;
+    try {
+      this.sendJson({ id: reqId, error: { code, message } });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async #handleServerRequest(msg) {
+    const reqId = msg.id; // Preserve exact JSON-RPC id type (number or string)
+    const epochAtRequest = this.connectionEpoch;
+    const method = String(msg.method || '');
+    const params = msg.params && typeof msg.params === 'object' ? msg.params : {};
+    const threadId = String(params.threadId || params.conversationId || '');
+    const turnCtx = threadId ? this.activeTurns.get(threadId) : null;
+    const approvalCtx = turnCtx?.approvalContext || null;
+    const broker = approvalCtx?.approvalBroker || null;
+
+    const failClosed = () => {
+      if (method === 'item/permissions/requestApproval') {
+        this.#sendServerResponse(epochAtRequest, reqId, { permissions: {}, scope: 'turn' });
+      } else if (
+        method === 'item/commandExecution/requestApproval' ||
+        method === 'item/fileChange/requestApproval' ||
+        method === 'execCommandApproval' ||
+        method === 'applyPatchApproval'
+      ) {
+        this.#sendServerResponse(epochAtRequest, reqId, { decision: 'decline' });
+      } else {
+        this.#sendServerError(
+          epochAtRequest,
+          reqId,
+          -32601,
+          `Unsupported or disallowed server request (${method})`,
+        );
+      }
+    };
+
+    // Strict A2A / read-only / headless isolation: never approve escalation without a live human approval broker
+    if (
+      !turnCtx ||
+      !broker ||
+      approvalCtx.source === 'agent' ||
+      approvalCtx.source === 'a2a' ||
+      turnCtx.sandbox === 'read-only'
+    ) {
+      failClosed();
+      return;
+    }
+
+    this.seenBrokers.add(broker);
+
+    let normalized = null;
+    if (method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval') {
+      const cmdStr = Array.isArray(params.command)
+        ? params.command.join(' ')
+        : String(params.command || '');
+      const netCtx = params.networkApprovalContext || null;
+      normalized = {
+        actionType: 'command',
+        supported: true,
+        scopeExpressible: true,
+        command: cmdStr,
+        cwd: String(params.cwd || this.cwd || ''),
+        networkContext: netCtx,
+        scope: netCtx ? 'network_host' : 'once',
+        modelReason: String(params.reason || ''),
+        protocolApprovalId: params.approvalId || null,
+        itemId: String(params.itemId || params.callId || ''),
+        turnId: String(params.turnId || turnCtx.turnId || ''),
+      };
+    } else if (method === 'item/fileChange/requestApproval' || method === 'applyPatchApproval') {
+      const paths = [];
+      if (params.fileChanges && typeof params.fileChanges === 'object') {
+        paths.push(...Object.keys(params.fileChanges));
+      }
+      if (params.grantRoot) {
+        paths.push(String(params.grantRoot));
+      }
+      normalized = {
+        actionType: 'file_change',
+        supported: true,
+        scopeExpressible: true,
+        paths,
+        cwd: String(this.cwd || ''),
+        scope: params.grantRoot ? 'session' : 'once',
+        modelReason: String(params.reason || ''),
+        itemId: String(params.itemId || params.callId || ''),
+        turnId: String(params.turnId || turnCtx.turnId || ''),
+      };
+    } else if (method === 'item/permissions/requestApproval') {
+      const perms = params.permissions || {};
+      const parts = [];
+      const paths = [];
+      if (perms.network?.enabled) {
+        parts.push('网络访问 (network.enabled=true)');
+      }
+      if (perms.fileSystem) {
+        const fsPerms = perms.fileSystem;
+        if (Array.isArray(fsPerms.read) && fsPerms.read.length > 0) {
+          parts.push(`读路径: ${fsPerms.read.join(', ')}`);
+          paths.push(...fsPerms.read);
+        }
+        if (Array.isArray(fsPerms.write) && fsPerms.write.length > 0) {
+          parts.push(`写路径: ${fsPerms.write.join(', ')}`);
+          paths.push(...fsPerms.write);
+        }
+        if (Array.isArray(fsPerms.entries) && fsPerms.entries.length > 0) {
+          for (const e of fsPerms.entries) {
+            const p = e?.path?.path || e?.path?.pattern || e?.path?.value?.kind || 'unknown';
+            parts.push(`${e.access}:${p}`);
+            if (e?.path?.path) paths.push(e.path.path);
+          }
+        }
+      }
+      normalized = {
+        actionType: 'permissions',
+        supported: true,
+        scopeExpressible: parts.length > 0,
+        paths,
+        cwd: String(params.cwd || this.cwd || ''),
+        permissions: perms,
+        permissionsSummary: parts.join('；'),
+        scope: 'turn',
+        modelReason: String(params.reason || ''),
+        itemId: String(params.itemId || ''),
+        turnId: String(params.turnId || turnCtx.turnId || ''),
+      };
+    } else {
+      // Unknown server request method -> Fail-Closed!
+      failClosed();
+      return;
+    }
+
+    try {
+      const res = await broker.requestRuntimeApproval(
+        {
+          providerId: 'codex',
+          runtimeLabel: 'ChatGPT / Codex',
+          runtimeInstanceId: this.runtimeInstanceId,
+          connectionEpoch: epochAtRequest,
+          rpcRequestId: reqId,
+          requestMethod: method,
+          threadId,
+          ownerUserId: approvalCtx.ownerUserId || '',
+          channel: approvalCtx.channel || '',
+          chatKey: approvalCtx.chatKey || '',
+          taskKey: approvalCtx.taskKey || '',
+          source: approvalCtx.source || 'user',
+          workspaceDir: approvalCtx.workspaceDir || this.cwd || '',
+          ...normalized,
+        },
+        {
+          sendPromptFn: approvalCtx.sendPromptFn,
+          signal: turnCtx.signal,
+        },
+      );
+
+      if (method === 'item/permissions/requestApproval') {
+        if (res.decision === 'accept') {
+          this.#sendServerResponse(epochAtRequest, reqId, {
+            permissions: params.permissions || {},
+            scope: 'turn',
+          });
+        } else {
+          this.#sendServerResponse(epochAtRequest, reqId, {
+            permissions: {},
+            scope: 'turn',
+          });
+        }
+        return;
+      }
+
+      const finalDecision =
+        res.decision === 'accept' ? 'accept' : res.decision === 'cancel' ? 'cancel' : 'decline';
+      this.#sendServerResponse(epochAtRequest, reqId, { decision: finalDecision });
+    } catch {
+      failClosed();
+    }
+  }
+
   async runTurn({
     prompt,
     displayPrompt = prompt,
     sessionId = '',
     cwd = this.cwd,
     sandbox = 'workspace-write',
+    approvalPolicy = '',
+    approvalContext = null,
     model = '',
     channel = '',
     timeoutSeconds = 600,
@@ -822,6 +1084,19 @@ export class CodexAppServerClient {
     await this.ensureStarted();
 
     const effectiveSandbox = sandbox || 'workspace-write';
+    const isHumanInteractive =
+      Boolean(approvalContext?.approvalBroker) &&
+      approvalContext?.source !== 'agent' &&
+      approvalContext?.source !== 'a2a' &&
+      effectiveSandbox !== 'read-only';
+    const effectiveApprovalPolicy = isHumanInteractive
+      ? String(approvalPolicy || 'on-request').trim()
+      : 'never';
+
+    if (approvalContext?.approvalBroker) {
+      this.seenBrokers.add(approvalContext.approvalBroker);
+    }
+
     let activeThreadId = '';
     let resumed = false;
 
@@ -842,7 +1117,7 @@ export class CodexAppServerClient {
         threadId: sessionId,
         cwd: cwd || this.cwd,
         sandbox: effectiveSandbox,
-        approvalPolicy: 'never',
+        approvalPolicy: effectiveApprovalPolicy,
       };
       if (model) resumeParams.model = model;
       try {
@@ -857,7 +1132,7 @@ export class CodexAppServerClient {
       const startParams = {
         cwd: cwd || this.cwd,
         sandbox: effectiveSandbox,
-        approvalPolicy: 'never',
+        approvalPolicy: effectiveApprovalPolicy,
         ephemeral: false,
       };
       if (model) startParams.model = model;
@@ -887,6 +1162,9 @@ export class CodexAppServerClient {
       const turnCtx = {
         turnId: '',
         detachedEntry: null,
+        sandbox: effectiveSandbox,
+        approvalContext,
+        signal,
         timeoutSeconds,
         abortRequested: false,
         abortIsTimeout: false,
@@ -1000,7 +1278,7 @@ export class CodexAppServerClient {
       const turnParams = {
         threadId: activeThreadId,
         input: buildCodexTurnInput(prompt, { existsFn }),
-        approvalPolicy: 'never',
+        approvalPolicy: effectiveApprovalPolicy,
       };
       if (model) turnParams.model = model;
 
@@ -1063,7 +1341,7 @@ export async function disposeAllCodexClients() {
  */
 export async function runCodexAppServerAgent(
   agent,
-  { prompt, sessionId = '', priorThread = null, channel = '', signal },
+  { prompt, sessionId = '', priorThread = null, channel = '', signal, approvalContext = null },
   { spawnImpl = null, client = null, existsFn = (p) => fs.existsSync(p), generatedImagesRoot = DEFAULT_CODEX_GENERATED_IMAGES_DIR } = {},
 ) {
   if (!agent.bin) {
@@ -1084,6 +1362,8 @@ export async function runCodexAppServerAgent(
           sessionId,
           cwd: agent.cwd,
           sandbox: agent.sandbox,
+          approvalPolicy: agent.approvalPolicy,
+          approvalContext,
           model: agent.model,
           channel,
           timeoutSeconds: agent.timeoutSeconds || 600,
@@ -1102,6 +1382,8 @@ export async function runCodexAppServerAgent(
           sessionId: '',
           cwd: agent.cwd,
           sandbox: agent.sandbox,
+          approvalPolicy: agent.approvalPolicy,
+          approvalContext,
           model: agent.model,
           channel,
           timeoutSeconds: agent.timeoutSeconds || 600,
@@ -1118,6 +1400,8 @@ export async function runCodexAppServerAgent(
       sessionId: '',
       cwd: agent.cwd,
       sandbox: agent.sandbox,
+      approvalPolicy: agent.approvalPolicy,
+      approvalContext,
       model: agent.model,
       channel,
       timeoutSeconds: agent.timeoutSeconds || 600,
@@ -1348,6 +1632,9 @@ export async function runExternalAgent(agent, params, deps = {}) {
   if (agent.type === 'codex') {
     return runCodexAgent(agent, params, deps);
   }
+  if (agent.type === 'acp') {
+    return runAgyAcpAgent(agent, params, deps);
+  }
   if (agent.type === 'openai-http') {
     return runOpenAiHttpAgent(agent, params, deps);
   }
@@ -1356,3 +1643,5 @@ export async function runExternalAgent(agent, params, deps = {}) {
   }
   throw new Error(`不支持的 Agent 类型: ${agent.type}`);
 }
+
+export { disposeAllAcpClients };

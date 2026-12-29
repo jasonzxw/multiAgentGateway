@@ -7,6 +7,14 @@ export const DEFAULT_BRAIN_DIR = path.join(os.homedir(), '.gemini', 'antigravity
 export const DEFAULT_REPLIED_DIR = path.join(DATA_DIR, 'replied');
 const MAX_FEISHU_TEXT_CHUNK = 3500;
 
+export const MONITOR_STATES = Object.freeze({
+  RUNNING: 'RUNNING',
+  WAITING_APPROVAL: 'WAITING_APPROVAL',
+  SUSPECTED_APPROVAL: 'SUSPECTED_APPROVAL',
+  STALLED: 'STALLED',
+  DISCONNECTED: 'DISCONNECTED',
+});
+
 export function sanitizeMarkerId(messageId) {
   return String(messageId || '').replace(/[^a-zA-Z0-9._-]/g, '_');
 }
@@ -165,12 +173,34 @@ export function extractFinalAssistantReply(
   return extractLatestAssistantReply(conversationId, brainDir, options)?.text || '';
 }
 
+function isPathOutsideWorkspace(targetPath, workspaceDir) {
+  const target = String(targetPath || '').trim();
+  const root = String(workspaceDir || '').trim();
+  if (!target || !root || !path.isAbsolute(target)) return false;
+  const resolvedTarget = path.resolve(target);
+  const resolvedRoot = path.resolve(root);
+  if (resolvedTarget === resolvedRoot) return false;
+  return !resolvedTarget.startsWith(`${resolvedRoot}${path.sep}`);
+}
+
 /**
- * Extract a concise, safe hint of the most recent pending tool/command from transcript.jsonl
- * so stall alerts tell the user WHAT is waiting for approval (e.g. `run_command: deploy_test.py`).
+ * Inspect the tail of transcript.jsonl to classify the most recent pending tool/command
+ * with graded evidence (never claiming certainty from inferred signals).
  */
-export function extractPendingActivityHint(conversationId, brainDir = DEFAULT_BRAIN_DIR) {
-  if (!conversationId) return '';
+export function classifyPendingActivity(
+  conversationId,
+  brainDir = DEFAULT_BRAIN_DIR,
+  { workspaceDir = '' } = {},
+) {
+  const empty = {
+    state: MONITOR_STATES.RUNNING,
+    hint: '',
+    evidenceLevel: 'none',
+    likelyApproval: false,
+    toolName: '',
+    sensitiveFlags: [],
+  };
+  if (!conversationId) return empty;
   const compactPath = path.join(
     brainDir,
     conversationId,
@@ -178,7 +208,8 @@ export function extractPendingActivityHint(conversationId, brainDir = DEFAULT_BR
     'logs',
     'transcript.jsonl',
   );
-  if (!fs.existsSync(compactPath)) return '';
+  if (!fs.existsSync(compactPath)) return empty;
+
   try {
     const raw = fs.readFileSync(compactPath, 'utf8');
     const lines = raw.split('\n').filter((l) => l.trim()).slice(-20);
@@ -190,43 +221,238 @@ export function extractPendingActivityHint(conversationId, brainDir = DEFAULT_BR
         continue;
       }
       const stepType = String(entry?.type || '');
+      const sensitiveFlags = [];
+
       if (stepType === 'RUN_COMMAND' || entry?.runCommand) {
         const cmd = entry?.runCommand?.commandLine || entry?.commandLine || entry?.command || '';
         const summary = entry?.runCommand?.toolSummary || '';
+        const bypass = Boolean(entry?.runCommand?.bypassSandbox || entry?.bypassSandbox);
+        if (bypass) sensitiveFlags.push('bypass_sandbox');
         const detail = String(summary || cmd).replace(/\s+/g, ' ').trim().slice(0, 100);
-        if (detail) return `终端命令：${detail}`;
-      }
-      if (stepType === 'PLANNER_RESPONSE' && Array.isArray(entry?.plannerResponse?.toolCalls)) {
-        const calls = entry.plannerResponse.toolCalls;
-        const lastCall = calls[calls.length - 1];
-        if (lastCall?.name) {
-          let argHint = '';
-          try {
-            const parsedArgs = typeof lastCall.argumentsJson === 'string'
-              ? JSON.parse(lastCall.argumentsJson)
-              : lastCall.arguments || {};
-            argHint =
-              parsedArgs.toolSummary ||
-              parsedArgs.CommandLine ||
-              parsedArgs.Path ||
-              parsedArgs.Url ||
-              parsedArgs.Role ||
-              '';
-          } catch {
-            argHint = '';
-          }
-          const suffix = argHint ? `（${String(argHint).replace(/\s+/g, ' ').trim().slice(0, 80)}）` : '';
-          return `工具 ${lastCall.name}${suffix}`;
+        if (detail) {
+          return {
+            state: bypass ? MONITOR_STATES.SUSPECTED_APPROVAL : MONITOR_STATES.RUNNING,
+            hint: `终端命令：${detail}`,
+            evidenceLevel: bypass ? 'inferred_approval' : 'running_tool',
+            likelyApproval: bypass,
+            toolName: 'run_command',
+            sensitiveFlags,
+          };
         }
       }
+
+      const toolCalls = Array.isArray(entry?.plannerResponse?.toolCalls)
+        ? entry.plannerResponse.toolCalls
+        : Array.isArray(entry?.tool_calls)
+          ? entry.tool_calls
+          : null;
+
+      if (stepType === 'PLANNER_RESPONSE' && toolCalls && toolCalls.length > 0) {
+        const lastCall = toolCalls[toolCalls.length - 1];
+        const toolName = String(lastCall?.name || '').trim();
+        if (toolName) {
+          let parsedArgs = {};
+          try {
+            parsedArgs =
+              typeof lastCall.argumentsJson === 'string'
+                ? JSON.parse(lastCall.argumentsJson)
+                : lastCall.arguments || {};
+          } catch {
+            parsedArgs = {};
+          }
+          if (parsedArgs.BypassSandbox === true || parsedArgs.bypassSandbox === true) {
+            sensitiveFlags.push('bypass_sandbox');
+          }
+          if (['ask_custom_permission', 'ask_question'].includes(toolName)) {
+            sensitiveFlags.push('interactive_prompt');
+          }
+          const pathArg = parsedArgs.Path || parsedArgs.path || '';
+          if (isPathOutsideWorkspace(pathArg, workspaceDir)) {
+            sensitiveFlags.push('outside_workspace');
+          }
+          const argHint =
+            parsedArgs.toolSummary ||
+            parsedArgs.CommandLine ||
+            parsedArgs.Path ||
+            parsedArgs.Url ||
+            parsedArgs.Role ||
+            '';
+          const suffix = argHint ? `（${String(argHint).replace(/\s+/g, ' ').trim().slice(0, 80)}）` : '';
+          const likelyApproval = sensitiveFlags.length > 0;
+          return {
+            state: likelyApproval ? MONITOR_STATES.SUSPECTED_APPROVAL : MONITOR_STATES.RUNNING,
+            hint: `工具 ${toolName}${suffix}`,
+            evidenceLevel: likelyApproval ? 'inferred_approval' : 'running_tool',
+            likelyApproval,
+            toolName,
+            sensitiveFlags,
+          };
+        }
+      }
+
       if (stepType && !['USER_INPUT', 'PLANNER_RESPONSE'].includes(stepType)) {
-        return `步骤 ${stepType}`;
+        return {
+          state: MONITOR_STATES.RUNNING,
+          hint: `步骤 ${stepType}`,
+          evidenceLevel: 'running_step',
+          likelyApproval: false,
+          toolName: stepType,
+          sensitiveFlags,
+        };
       }
     }
   } catch {
-    return '';
+    return empty;
   }
-  return '';
+  return empty;
+}
+
+/**
+ * Extract a concise, safe hint of the most recent pending tool/command from transcript.jsonl
+ * so stall alerts tell the user WHAT is waiting for approval (e.g. `run_command: deploy_test.py`).
+ */
+export function extractPendingActivityHint(conversationId, brainDir = DEFAULT_BRAIN_DIR) {
+  return classifyPendingActivity(conversationId, brainDir).hint;
+}
+
+/**
+ * Four independent health timers so an active approval wait on tool A never masks:
+ * - tool B stalling on normal execution (`toolProgressTimeoutMs`)
+ * - runtime connection loss (`heartbeatTimeoutMs`)
+ * - overall task ceiling (`taskTimeoutMs`)
+ */
+export function createFourTimerTracker({
+  approvalTimeoutMs = 180_000,
+  toolProgressTimeoutMs = 60_000,
+  heartbeatTimeoutMs = 30_000,
+  taskTimeoutMs = 45 * 60_000,
+  nowFn = () => Date.now(),
+} = {}) {
+  const startedAt = nowFn();
+  let lastHeartbeatAt = startedAt;
+  let disconnected = false;
+  const tools = new Map();
+
+  function recordHeartbeat(now = nowFn()) {
+    lastHeartbeatAt = now;
+    disconnected = false;
+  }
+
+  function markDisconnected() {
+    disconnected = true;
+  }
+
+  function startTool(toolId, now = nowFn()) {
+    const id = String(toolId || '').trim();
+    if (!id) return;
+    tools.set(id, {
+      toolId: id,
+      startedAt: now,
+      lastProgressAt: now,
+      waitingApproval: false,
+      approvalId: '',
+      approvalDeadlineAt: 0,
+    });
+  }
+
+  function recordToolProgress(toolId, now = nowFn()) {
+    const id = String(toolId || '').trim();
+    if (!id) return;
+    const item = tools.get(id);
+    if (!item) {
+      startTool(id, now);
+      return;
+    }
+    item.lastProgressAt = now;
+  }
+
+  function markToolWaitingApproval(
+    toolId,
+    { approvalId = '', expiresAt = 0, now = nowFn() } = {},
+  ) {
+    const id = String(toolId || '').trim();
+    if (!id) return;
+    let item = tools.get(id);
+    if (!item) {
+      startTool(id, now);
+      item = tools.get(id);
+    }
+    item.waitingApproval = true;
+    item.approvalId = String(approvalId || '');
+    item.approvalDeadlineAt = expiresAt > 0 ? expiresAt : now + approvalTimeoutMs;
+  }
+
+  function clearToolApproval(toolId, now = nowFn()) {
+    const id = String(toolId || '').trim();
+    const item = tools.get(id);
+    if (!item) return;
+    item.waitingApproval = false;
+    item.approvalId = '';
+    item.approvalDeadlineAt = 0;
+    item.lastProgressAt = now;
+  }
+
+  function finishTool(toolId) {
+    tools.delete(String(toolId || '').trim());
+  }
+
+  function evaluate(now = nowFn()) {
+    const expiredApprovals = [];
+    const stalledTools = [];
+    let pendingApprovalCount = 0;
+
+    for (const item of tools.values()) {
+      if (item.waitingApproval) {
+        pendingApprovalCount += 1;
+        if (item.approvalDeadlineAt > 0 && now >= item.approvalDeadlineAt) {
+          expiredApprovals.push({
+            toolId: item.toolId,
+            approvalId: item.approvalId,
+            deadlineAt: item.approvalDeadlineAt,
+          });
+        }
+      } else if (toolProgressTimeoutMs > 0 && now - item.lastProgressAt >= toolProgressTimeoutMs) {
+        stalledTools.push({
+          toolId: item.toolId,
+          idleMs: now - item.lastProgressAt,
+        });
+      }
+    }
+
+    const heartbeatExpired =
+      disconnected || (heartbeatTimeoutMs > 0 && now - lastHeartbeatAt >= heartbeatTimeoutMs);
+    const taskExpired = taskTimeoutMs > 0 && now - startedAt >= taskTimeoutMs;
+
+    let state = MONITOR_STATES.RUNNING;
+    if (heartbeatExpired) {
+      state = MONITOR_STATES.DISCONNECTED;
+    } else if (stalledTools.length > 0 || taskExpired) {
+      state = MONITOR_STATES.STALLED;
+    } else if (pendingApprovalCount > 0) {
+      state = MONITOR_STATES.WAITING_APPROVAL;
+    }
+
+    return {
+      state,
+      pendingApprovalCount,
+      activeToolCount: tools.size,
+      expiredApprovals,
+      stalledTools,
+      heartbeatExpired,
+      taskExpired,
+    };
+  }
+
+  return {
+    recordHeartbeat,
+    markDisconnected,
+    startTool,
+    recordToolProgress,
+    markToolWaitingApproval,
+    clearToolApproval,
+    finishTool,
+    evaluate,
+  };
 }
 
 function getTranscriptMtimeMs(conversationId, brainDir = DEFAULT_BRAIN_DIR) {
@@ -260,6 +486,9 @@ export async function monitorConversation({
   getConversationFn,
   sendReplyFn,
   onFinalReply = null,
+  onStateChange = null,
+  getPendingApprovalsFn = null,
+  workspaceDir = '',
   minStepIndex = -1,
   signal = null,
   brainDir = DEFAULT_BRAIN_DIR,
@@ -267,6 +496,8 @@ export async function monitorConversation({
   pollIntervalMs = 3000,
   idlePollIntervalMs = 5000,
   stallAlertMs = 60_000,
+  suspectedApprovalAlertMs = 15_000,
+  disconnectThreshold = 3,
   idleGraceMs = 15_000,
   idleTailMs = 15 * 60_000,
   maxWatchMs = 45 * 60_000,
@@ -281,8 +512,24 @@ export async function monitorConversation({
   let lastMarkerMtimeMs = getReplyMarkerMtimeMs(messageId, repliedDir);
   let sawRunning = false;
   let stallAlertSent = false;
+  let disconnectAlertSent = false;
+  let consecutiveErrors = 0;
+  let lastObservedState = MONITOR_STATES.RUNNING;
   let relayedTurns = 0;
   let idleSince = 0;
+
+  const notifyState = (nextState, detail = {}) => {
+    if (nextState !== lastObservedState) {
+      lastObservedState = nextState;
+      if (typeof onStateChange === 'function') {
+        try {
+          onStateChange({ state: nextState, conversationId, ...detail });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
 
   while (nowFn() - startedAt < maxWatchMs) {
     if (signal?.aborted) {
@@ -304,8 +551,26 @@ export async function monitorConversation({
     try {
       const res = await getConversationFn(conversationId);
       conv = res?.conversation || res;
+      consecutiveErrors = 0;
+      if (disconnectAlertSent) {
+        disconnectAlertSent = false;
+        notifyState(MONITOR_STATES.RUNNING, { recovered: true });
+      }
     } catch (err) {
-      logFn('warn', `GetConversation(${conversationId}) failed: ${err?.message || err}`);
+      consecutiveErrors += 1;
+      logFn('warn', `GetConversation(${conversationId}) failed (${consecutiveErrors}): ${err?.message || err}`);
+      if (disconnectThreshold > 0 && consecutiveErrors >= disconnectThreshold && !disconnectAlertSent) {
+        disconnectAlertSent = true;
+        notifyState(MONITOR_STATES.DISCONNECTED, { consecutiveErrors });
+        await sendReplyFn(
+          messageId,
+          [
+            `🔌 「${title}」与 Antigravity 客户端连接中断（连续 ${consecutiveErrors} 次轮询失败）`,
+            '请检查客户端是否仍在运行；若已重连，监控将自动恢复。',
+            `对话 ID：${conversationId}`,
+          ].join('\n'),
+        );
+      }
       continue;
     }
 
@@ -326,20 +591,58 @@ export async function monitorConversation({
     if (runState === 'RUN_STATE_RUNNING') {
       sawRunning = true;
       idleSince = 0;
-      if (!stallAlertSent && now - lastActivityAt >= stallAlertMs) {
+
+      const activeApprovals = typeof getPendingApprovalsFn === 'function' ? getPendingApprovalsFn() || [] : [];
+      if (Array.isArray(activeApprovals) && activeApprovals.length > 0) {
+        notifyState(MONITOR_STATES.WAITING_APPROVAL, { pendingCount: activeApprovals.length });
+        continue;
+      }
+
+      const classified = classifyPendingActivity(conversationId, brainDir, { workspaceDir });
+      const idleDurationMs = now - lastActivityAt;
+      const effectiveThresholdMs =
+        classified.likelyApproval && suspectedApprovalAlertMs > 0
+          ? Math.min(suspectedApprovalAlertMs, stallAlertMs)
+          : stallAlertMs;
+
+      if (!stallAlertSent && idleDurationMs >= effectiveThresholdMs) {
         stallAlertSent = true;
-        const waitSec = Math.round((now - lastActivityAt) / 1000);
-        const pendingHint = extractPendingActivityHint(conversationId, brainDir);
-        logFn('info', `Conversation ${conversationId} stalled for ${waitSec}s; sending alert (hint=${pendingHint || 'none'}).`);
-        const alertLines = [
-          `⏳ 「${title}」已超过 ${waitSec} 秒无新进展`,
-          pendingHint
-            ? `当前卡在：${pendingHint}`
-            : '很可能正在 Antigravity 客户端等待你点击「同意/确认」（或正在执行耗时命令）。',
-          '如需中止监控可回复 /stop；如需批准请到客户端点击确认。',
-          `对话 ID：${conversationId}`,
-        ];
+        const waitSec = Math.round(idleDurationMs / 1000);
+        const pendingHint = classified.hint;
+        const nextState = classified.likelyApproval
+          ? MONITOR_STATES.SUSPECTED_APPROVAL
+          : MONITOR_STATES.STALLED;
+        notifyState(nextState, {
+          waitSeconds: waitSec,
+          pendingHint,
+          evidenceLevel: classified.evidenceLevel,
+          sensitiveFlags: classified.sensitiveFlags,
+        });
+        logFn(
+          'info',
+          `Conversation ${conversationId} ${nextState} for ${waitSec}s; sending alert (hint=${pendingHint || 'none'}, flags=${classified.sensitiveFlags.join(',') || 'none'}).`,
+        );
+        const flagTag = classified.sensitiveFlags.length > 0
+          ? `（信号：${classified.sensitiveFlags.join(' / ')}）`
+          : '';
+        const alertLines = classified.likelyApproval
+          ? [
+              `🟡 「${title}」疑似正在等待客户端确认（已静默 ${waitSec} 秒）${flagTag}`,
+              pendingHint ? `推断卡在：${pendingHint}` : '推断正在等待宿主客户端权限弹窗。',
+              '提示：此为基于日志特征的推断，不会自动放行。如需批准请到客户端点击，或回复 /stop 中止监控。',
+              `对话 ID：${conversationId}`,
+            ]
+          : [
+              `⏳ 「${title}」已超过 ${waitSec} 秒无新进展`,
+              pendingHint
+                ? `当前卡在：${pendingHint}`
+                : '很可能正在 Antigravity 客户端等待你点击「同意/确认」（或正在执行耗时命令）。',
+              '如需中止监控可回复 /stop；如需批准请到客户端点击确认。',
+              `对话 ID：${conversationId}`,
+            ];
         await sendReplyFn(messageId, alertLines.join('\n'));
+      } else {
+        notifyState(MONITOR_STATES.RUNNING);
       }
       continue;
     }

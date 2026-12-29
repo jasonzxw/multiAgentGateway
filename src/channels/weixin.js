@@ -538,6 +538,7 @@ function startWeixinAccountPoller({
   getSessionStore,
   activeWatchers,
   communication = null,
+  approvalBroker = null,
   onReloadRequested = null,
   notifier = null,
   log,
@@ -587,6 +588,7 @@ function startWeixinAccountPoller({
       const last = items[items.length - 1];
       const combinedText = items.map((it) => it.text).filter(Boolean).join('\n\n');
       const firstQuoted = items.find((it) => it.quotedText)?.quotedText || '';
+      const hasAnyQuoted = items.some((it) => Boolean(it.isQuoted || it.quotedText || it.parentMessageKey));
       const firstParentKey = items.find((it) => it.parentMessageKey)?.parentMessageKey || '';
       const firstRootKey = items.find((it) => it.rootMessageKey)?.rootMessageKey || '';
       const weixinInboxDir = config?.weixin?.inboxDir || DEFAULT_WEIXIN_INBOX_DIR;
@@ -603,6 +605,7 @@ function startWeixinAccountPoller({
         parentMessageKey: firstParentKey,
         rootMessageKey: firstRootKey,
         quotedText: firstQuoted,
+        isQuoted: hasAnyQuoted,
         rawChatId: last.rawChatId,
         rawMessageId: last.rawMessageId,
         senderId: last.senderId,
@@ -704,6 +707,7 @@ function startWeixinAccountPoller({
         sessions,
         activeWatchers,
         communication,
+        approvalBroker,
         onReloadRequested,
         log,
       });
@@ -821,6 +825,7 @@ function startWeixinAccountPoller({
       parentMessageKey,
       rootMessageKey,
       quotedText,
+      isQuoted: Boolean(quoteInfo.refMsgId || quotedText),
       rawChatId: access.userId,
       rawMessageId: access.messageId,
       senderId: access.userId,
@@ -916,6 +921,7 @@ export function startWeixinChannel({
   getSessionStore,
   activeWatchers,
   communication = null,
+  approvalBroker = null,
   onReloadRequested = null,
   notifier = null,
   log,
@@ -943,6 +949,7 @@ export function startWeixinChannel({
           getSessionStore,
           activeWatchers,
           communication,
+          approvalBroker,
           onReloadRequested,
           notifier,
           log,
