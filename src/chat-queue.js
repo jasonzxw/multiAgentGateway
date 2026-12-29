@@ -11,11 +11,13 @@ export class ChatSerialQueue {
     const key = String(chatKey || 'default');
     const prev = this.chains.get(key) || Promise.resolve();
     const next = prev.catch(() => {}).then(() => taskFn());
-    const tracked = next.finally(() => {
-      if (this.chains.get(key) === tracked) {
-        this.chains.delete(key);
-      }
-    });
+    const tracked = next
+      .catch(() => {})
+      .finally(() => {
+        if (this.chains.get(key) === tracked) {
+          this.chains.delete(key);
+        }
+      });
     this.chains.set(key, tracked);
     return next;
   }

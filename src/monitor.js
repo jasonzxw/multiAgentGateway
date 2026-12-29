@@ -429,3 +429,136 @@ export async function monitorConversation({
   logFn('warn', `Stopped monitoring conversation ${conversationId} after reaching maxWatchMs.`);
   return { status: 'timeout', relayedTurns };
 }
+
+/**
+ * Wait for a single Antigravity turn to finish and return its final visible assistant text.
+ * Pure programmatic execution helper for unified Agent Runtime / A2A callers
+ * (never touches IM reply markers or sends channel notifications).
+ */
+export async function waitForAntigravityTurn({
+  conversationId,
+  getConversationFn,
+  minStepIndex = -1,
+  signal = null,
+  brainDir = DEFAULT_BRAIN_DIR,
+  pollIntervalMs = 2000,
+  idleGraceMs = 15_000,
+  idleFlushGraceMs = 6000,
+  stallTimeoutMs = 90_000,
+  abortOnStall = false,
+  timeoutMs = 300_000,
+  onStall = null,
+  sleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  nowFn = () => Date.now(),
+  logFn = () => {},
+}) {
+  const startedAt = nowFn();
+  let lastActivityAt = startedAt;
+  let lastStateMarker = '';
+  let sawRunning = false;
+  let stallNotified = false;
+  let idleWithoutReplySince = 0;
+
+  while (nowFn() - startedAt < timeoutMs) {
+    if (signal?.aborted) {
+      return { status: 'aborted', text: '', stepIndex: minStepIndex, pendingHint: '' };
+    }
+
+    await sleepFn(pollIntervalMs);
+
+    if (signal?.aborted) {
+      return { status: 'aborted', text: '', stepIndex: minStepIndex, pendingHint: '' };
+    }
+
+    const now = nowFn();
+    let conv;
+    try {
+      const res = await getConversationFn(conversationId);
+      conv = res?.conversation || res;
+    } catch (err) {
+      logFn('warn', `[waitForAntigravityTurn] GetConversation(${conversationId}) failed: ${err?.message || err}`);
+      continue;
+    }
+
+    if (signal?.aborted) {
+      return { status: 'aborted', text: '', stepIndex: minStepIndex, pendingHint: '' };
+    }
+
+    const state = conv?.state || {};
+    const runState = state.runState || '';
+    const updateTimeMs = state.updateTime ? Date.parse(state.updateTime) || 0 : 0;
+    const transcriptMtimeMs = getTranscriptMtimeMs(conversationId, brainDir);
+    const stateMarker = `${runState}|${updateTimeMs}|${transcriptMtimeMs}`;
+
+    if (stateMarker !== lastStateMarker) {
+      lastStateMarker = stateMarker;
+      lastActivityAt = now;
+      stallNotified = false;
+    }
+
+    if (runState === 'RUN_STATE_RUNNING') {
+      sawRunning = true;
+      idleWithoutReplySince = 0;
+      if (stallTimeoutMs > 0 && !stallNotified && now - lastActivityAt >= stallTimeoutMs) {
+        stallNotified = true;
+        const pendingHint = extractPendingActivityHint(conversationId, brainDir);
+        if (typeof onStall === 'function') {
+          try {
+            await onStall({ conversationId, waitSeconds: Math.round((now - lastActivityAt) / 1000), pendingHint });
+          } catch {
+            // ignore
+          }
+        }
+        if (abortOnStall) {
+          return {
+            status: 'stalled',
+            text: '',
+            stepIndex: minStepIndex,
+            pendingHint: pendingHint || '等待客户端交互确认',
+          };
+        }
+      }
+      continue;
+    }
+
+    if (runState === 'RUN_STATE_IDLE') {
+      const latest = extractLatestAssistantReply(conversationId, brainDir, { minStepIndex });
+      const hasNewReply = Boolean(latest && latest.text);
+      if (hasNewReply) {
+        return {
+          status: 'completed',
+          text: latest.text,
+          stepIndex: latest.stepIndex,
+          pendingHint: '',
+        };
+      }
+      if (sawRunning) {
+        if (!idleWithoutReplySince) {
+          idleWithoutReplySince = now;
+        }
+        if (now - idleWithoutReplySince >= idleFlushGraceMs) {
+          return {
+            status: 'empty_reply',
+            text: '',
+            stepIndex: minStepIndex,
+            pendingHint: '',
+          };
+        }
+      } else if (now - startedAt >= idleGraceMs) {
+        return {
+          status: 'empty_reply',
+          text: '',
+          stepIndex: minStepIndex,
+          pendingHint: '',
+        };
+      }
+    }
+  }
+
+  return {
+    status: 'timeout',
+    text: '',
+    stepIndex: minStepIndex,
+    pendingHint: extractPendingActivityHint(conversationId, brainDir),
+  };
+}

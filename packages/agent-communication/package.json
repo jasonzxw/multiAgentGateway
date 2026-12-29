@@ -1,0 +1,13 @@
+{
+  "name": "@multi-agent-gateway/agent-communication",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Standalone local Agent-to-Agent (A2A) communication package with policy guardrails, JSONL storage, Unix socket JSON-RPC server, CLI, and stdio MCP server.",
+  "main": "./src/index.js",
+  "bin": {
+    "mag": "./src/cli.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildAgentRegistry } from './agents.js';
@@ -235,6 +236,50 @@ export function loadConfig({
   }
   const agents = buildAgentRegistry(rawAgents, { workspaceDir });
 
+  const fileA2a = fileConfig.a2a && typeof fileConfig.a2a === 'object' ? fileConfig.a2a : {};
+  const a2aEnabledEnv = env.GATEWAY_A2A_ENABLED;
+  const a2aEnabled =
+    a2aEnabledEnv !== undefined
+      ? !['0', 'false', 'no', 'off'].includes(String(a2aEnabledEnv).trim().toLowerCase())
+      : fileA2a.enabled !== undefined
+        ? Boolean(fileA2a.enabled)
+        : true;
+  const a2aSocketPath = (
+    env.MAG_A2A_SOCKET_PATH ||
+    fileA2a.socketPath ||
+    path.join(os.homedir(), '.multi-agent-gateway', 'a2a.sock')
+  ).trim();
+  const a2aStorageDir = (
+    env.GATEWAY_A2A_STORAGE_DIR ||
+    fileA2a.storageDir ||
+    path.join(DATA_DIR, 'a2a')
+  ).trim();
+  const a2aMaxRoundsRaw = Number(env.GATEWAY_A2A_MAX_ROUNDS || fileA2a.maxRounds || 2);
+  const a2aMaxRounds = Number.isFinite(a2aMaxRoundsRaw) && a2aMaxRoundsRaw >= 1 ? Math.min(a2aMaxRoundsRaw, 5) : 2;
+  const a2aMaxDepthRaw = Number(env.GATEWAY_A2A_MAX_DEPTH || fileA2a.maxDepth || 1);
+  const a2aMaxDepth = Number.isFinite(a2aMaxDepthRaw) && a2aMaxDepthRaw >= 1 ? Math.min(a2aMaxDepthRaw, 3) : 1;
+  const a2aStepTimeoutRaw = Number(env.GATEWAY_A2A_STEP_TIMEOUT_SECONDS || fileA2a.stepTimeoutSeconds || 300);
+  const a2aStepTimeoutSeconds =
+    Number.isFinite(a2aStepTimeoutRaw) && a2aStepTimeoutRaw >= 15 ? a2aStepTimeoutRaw : 300;
+  const defaultParticipants = {
+    reviewer: {
+      provider: 'codex',
+      role: '代码与方案审查员',
+      accessMode: 'read-only',
+      systemPrompt: '你作为独立只读评审员，专注发现逻辑漏洞、并发风险、边界条件和遗漏项，直接给具体建议。',
+    },
+    architect: {
+      provider: 'antigravity',
+      role: '多仓技术架构师',
+      accessMode: 'read-only',
+      systemPrompt: '你作为多仓技术架构师，专注评估跨仓库契约、模块边界、兼容性与最小改动方案。',
+    },
+  };
+  const mergedParticipants = {
+    ...defaultParticipants,
+    ...(fileA2a.participants && typeof fileA2a.participants === 'object' ? fileA2a.participants : {}),
+  };
+
   return {
     configPath,
     dataDir: DATA_DIR,
@@ -256,6 +301,18 @@ export function loadConfig({
     feishuInboxDir,
     telegramInboxDir,
     agents,
+    a2a: {
+      enabled: a2aEnabled,
+      socketPath: a2aSocketPath,
+      storageDir: a2aStorageDir,
+      maxRounds: a2aMaxRounds,
+      maxDepth: a2aMaxDepth,
+      defaultAccessMode: String(fileA2a.defaultAccessMode || 'read-only').trim(),
+      defaultWriter: String(fileA2a.defaultWriter || 'antigravity').trim().toLowerCase(),
+      defaultReviewer: String(fileA2a.defaultReviewer || 'codex').trim().toLowerCase(),
+      stepTimeoutSeconds: a2aStepTimeoutSeconds,
+      participants: mergedParticipants,
+    },
     telegram: {
       enabled: tgEnabled,
       botToken: tgToken,

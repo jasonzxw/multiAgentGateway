@@ -3,6 +3,7 @@ import { GATEWAY_DIR, createConfigReloader } from './config.js';
 import { SessionStore } from './session.js';
 import { resolveAntigravityRuntime } from './runtime.js';
 import { disposeAllCodexClients } from './agents.js';
+import { initGatewayCommunication } from './communication.js';
 import { startHousekeeping } from './housekeeping.js';
 import { createCrossChannelNotifier } from './notifier.js';
 import { isFeishuConfigured, startFeishuChannel } from './channels/feishu.js';
@@ -23,6 +24,18 @@ function getSessionStore(timeoutMinutes) {
   return sessionStore;
 }
 
+function resolveStartMode(argv = process.argv.slice(2), env = process.env) {
+  for (const arg of argv) {
+    if (arg.startsWith('--mode=')) {
+      const val = arg.slice('--mode='.length).trim().toLowerCase();
+      if (['all', 'agents', 'channels'].includes(val)) return val;
+    }
+  }
+  const envVal = String(env.GATEWAY_MODE || '').trim().toLowerCase();
+  if (['all', 'agents', 'channels'].includes(envVal)) return envVal;
+  return 'all';
+}
+
 function log(level, msg, extra = '') {
   const ts = new Date().toISOString();
   const suffix = extra ? ` ${extra}` : '';
@@ -37,16 +50,20 @@ process.on('uncaughtException', (err) => {
   log('error', 'Uncaught exception:', err?.stack || String(err));
 });
 
-function main() {
+async function main() {
+  const mode = resolveStartMode();
   const config = getConfig();
-  const hasFeishu = isFeishuConfigured(config);
-  const hasTelegram = isTelegramConfigured(config);
-  const hasWeixin = isWeixinConfigured(config);
+  const enableChannels = mode === 'all' || mode === 'channels';
+  const enableA2a = (mode === 'all' || mode === 'agents') && config.a2a?.enabled !== false;
 
-  if (!hasFeishu && !hasTelegram && !hasWeixin) {
+  const hasFeishu = enableChannels && isFeishuConfigured(config);
+  const hasTelegram = enableChannels && isTelegramConfigured(config);
+  const hasWeixin = enableChannels && isWeixinConfigured(config);
+
+  if (!hasFeishu && !hasTelegram && !hasWeixin && !enableA2a) {
     log(
       'error',
-      `请先在 ${config.configPath} 中至少配置飞书 (appId/appSecret)、Telegram (telegram.botToken) 或微信 (npm run login:weixin)。`,
+      `请先在 ${config.configPath} 中至少启用 Agent 通信 (a2a.enabled) 或配置飞书/Telegram/微信渠道。`,
     );
     process.exit(1);
   }
@@ -73,13 +90,28 @@ function main() {
 
   log(
     'info',
-    `Starting standalone Multi-Agent Gateway (pid=${process.pid}, feishu=${hasFeishu}, telegram=${hasTelegram}, weixin=${hasWeixin}, defaultAgent=${config.agents?.defaultAgent || 'antigravity'}, agents=[${availableAgents}], workspaceDir=${config.workspaceDir})`,
+    `Starting standalone Multi-Agent Gateway (pid=${process.pid}, mode=${mode}, a2a=${enableA2a}, feishu=${hasFeishu}, telegram=${hasTelegram}, weixin=${hasWeixin}, defaultAgent=${config.agents?.defaultAgent || 'antigravity'}, agents=[${availableAgents}], workspaceDir=${config.workspaceDir})`,
   );
 
   let feishuHandle = null;
   let telegramHandle = null;
   let weixinHandle = null;
+  let commHandle = null;
   let shuttingDown = false;
+
+  let communication = null;
+  if (enableA2a) {
+    commHandle = initGatewayCommunication({ getConfig, log, startServer: true });
+    const a2aInit = await commHandle.ready;
+    if (a2aInit.ok) {
+      communication = a2aInit.communication;
+    } else if (mode === 'agents') {
+      log('error', '独立 Agent 通信模式 (--mode=agents) 启动失败：A2A Unix Socket 已被占用或不可用，进程退出以防双实例冲突。');
+      process.exit(1);
+    } else {
+      log('warn', '本地 A2A 通信服务未启动，本实例仅继续运行 IM 渠道（已禁用本地 A2A 写锁以防双实例冲突）。');
+    }
+  }
 
   const housekeeping = startHousekeeping({
     getConfig,
@@ -120,6 +152,11 @@ function main() {
     } catch {
       // ignore
     }
+    try {
+      await commHandle?.stop?.();
+    } catch {
+      // ignore
+    }
     for (const ctrl of activeWatchers.values()) {
       try {
         ctrl.abort();
@@ -149,6 +186,7 @@ function main() {
       getConfig,
       getSessionStore,
       activeWatchers,
+      communication,
       onReloadRequested,
       log,
     });
@@ -158,6 +196,7 @@ function main() {
       getConfig,
       getSessionStore,
       activeWatchers,
+      communication,
       onReloadRequested,
       log,
     });
@@ -167,6 +206,7 @@ function main() {
       getConfig,
       getSessionStore,
       activeWatchers,
+      communication,
       onReloadRequested,
       notifier,
       log,
@@ -174,4 +214,7 @@ function main() {
   }
 }
 
-main();
+void main().catch((err) => {
+  log('error', 'Fatal startup error:', err?.stack || String(err));
+  process.exit(1);
+});

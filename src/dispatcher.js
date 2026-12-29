@@ -86,8 +86,10 @@ export async function dispatchChannelMessage({
   text,
   replyFn,
   config,
+  getConfig = null,
   sessions,
   activeWatchers,
+  communication = null,
   onReloadRequested = null,
   log = () => {},
   deps = {},
@@ -209,6 +211,109 @@ export async function dispatchChannelMessage({
     return { status: 'topics_listed', count: items.length };
   }
 
+  if (cmd.action === 'compare' || cmd.action === 'coop' || cmd.action === 'discuss' || cmd.action === 'ask_agent') {
+    if (!communication) {
+      await replyFn('⚠️ 当前未启用 Agent 间通信服务（a2a.enabled=false 或仅渠道模式）。', { kind: 'error' });
+      return { status: 'a2a_unavailable' };
+    }
+    const watcherKey = `a2a:${chatKey}:${Date.now()}`;
+    const controller = new AbortController();
+    controller.__chatKey = chatKey;
+    activeWatchers.set(watcherKey, controller);
+
+    const a2aCfg = config.a2a || {};
+    const onProgress = async (evt) => {
+      if (evt?.message) {
+        await replyFn(evt.message, { kind: 'ack' });
+      }
+    };
+
+    const runPromise = (async () => {
+      try {
+        let res;
+        if (cmd.action === 'ask_agent') {
+          await replyFn(`🔎 [A2A] 正在向 ${cmd.agent} 发起只读咨询（不影响当前话题）…`, { kind: 'ack' });
+          res = await communication.ask({
+            from: 'user',
+            to: cmd.agent,
+            message: cmd.text,
+            accessMode: 'read-only',
+            signal: controller.signal,
+          });
+          const body = res.ok
+            ? `[A2A · ${res.agentId}]\n${res.text}`
+            : `❌ [A2A] 咨询 ${cmd.agent} 失败：${res.error || res.status}`;
+          await replyFn(body, { kind: res.ok ? 'result' : 'error', agent: cmd.agent, topic: 'A2A' });
+          return res;
+        }
+
+        if (cmd.action === 'compare') {
+          res = await communication.compare({
+            from: 'user',
+            targets: [a2aCfg.defaultWriter || 'antigravity', a2aCfg.defaultReviewer || 'codex'],
+            prompt: cmd.text,
+            signal: controller.signal,
+            onProgress,
+          });
+          await replyFn(res.ok ? res.report : `❌ [A2A] 多模型对比失败：${res.error || res.status}`, {
+            kind: res.ok ? 'result' : 'error',
+            agent: 'a2a',
+            topic: '对比',
+          });
+          return res;
+        }
+
+        if (cmd.action === 'discuss') {
+          res = await communication.discuss({
+            from: 'user',
+            participants: [a2aCfg.defaultWriter || 'antigravity', a2aCfg.defaultReviewer || 'codex'],
+            topic: cmd.text,
+            maxRounds: a2aCfg.maxRounds || 2,
+            signal: controller.signal,
+            onProgress,
+          });
+          await replyFn(res.ok ? res.report : `❌ [A2A] 多模型讨论失败：${res.error || res.status}`, {
+            kind: res.ok ? 'result' : 'error',
+            agent: 'a2a',
+            topic: '讨论',
+          });
+          return res;
+        }
+
+        res = await communication.coop({
+          from: 'user',
+          writer: a2aCfg.defaultWriter || 'antigravity',
+          reviewer: a2aCfg.defaultReviewer || 'codex',
+          prompt: cmd.text,
+          maxRounds: a2aCfg.maxRounds || 2,
+          signal: controller.signal,
+          onProgress,
+        });
+        await replyFn(res.ok ? res.report : `❌ [A2A] 交叉评审协作失败：${res.error || res.status}`, {
+          kind: res.ok ? 'result' : 'error',
+          agent: 'a2a',
+          topic: '协作',
+        });
+        return res;
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          await replyFn(`❌ [A2A] 执行异常：${err?.message || err}`, { kind: 'error' });
+        }
+        return { ok: false, status: controller.signal.aborted ? 'aborted' : 'error' };
+      } finally {
+        if (activeWatchers.get(watcherKey) === controller) {
+          activeWatchers.delete(watcherKey);
+        }
+      }
+    })();
+
+    return {
+      status: 'a2a_dispatched',
+      mode: cmd.action,
+      completionPromise: runPromise,
+    };
+  }
+
   if (cmd.action === 'status') {
     const rt = resolveRuntimeFn({
       lsAddress: config.lsAddress,
@@ -232,6 +337,7 @@ export async function dispatchChannelMessage({
       `- 当前活跃话题：${activeTopic}`,
       `- Antigravity 探针：${agStatus}`,
       `- ChatGPT / Codex：${codexStatus}`,
+      `- Agent 间通信 (A2A)：${communication ? `✅ 已启用（${config.a2a?.socketPath || 'in-process'}）` : '⚪ 未启用'}`,
       `- 工作目录：${config.workspaceDir || process.cwd()}`,
     ];
     await replyFn(statusLines.join('\n'), { kind: 'system' });
@@ -469,13 +575,75 @@ export async function dispatchChannelMessage({
           'info',
           `[${channel}] Running local agent "${targetAgent.id}" for ${messageKey} (resume=${Boolean(priorSessionId)}, topic=${thread.topic || '-'})`,
         );
-        const result = await runExternalAgentFn(targetAgent, {
-          prompt: cmd.text,
-          sessionId: priorSessionId,
-          priorThread,
-          channel,
-          signal: controller.signal,
-        });
+        const resolveLiveExternal = () => {
+          const latestCfg = typeof getConfig === 'function' ? getConfig() : config;
+          const latestReg = latestCfg?.agents || agentRegistry;
+          const liveAgent = resolveAgentByName(latestReg, targetAgent.id);
+          if (!liveAgent || !liveAgent.enabled || !liveAgent.available) {
+            return { disabled: true, liveAgent: null, effectiveSessionId: '' };
+          }
+          // If sandbox downgraded to read-only while queued and mode is `exec` (resume cannot change -s),
+          // start a fresh read-only session instead of reusing the old writable session!
+          const downgradedToReadOnly =
+            (targetAgent.sandbox || 'workspace-write') !== 'read-only' &&
+            liveAgent.sandbox === 'read-only';
+          const effectiveSessionId =
+            downgradedToReadOnly && liveAgent.mode === 'exec' ? '' : priorSessionId;
+          return { disabled: false, liveAgent, effectiveSessionId };
+        };
+
+        const invokeExternal = () => {
+          const { disabled, liveAgent, effectiveSessionId } = resolveLiveExternal();
+          if (disabled) {
+            throw new Error(`本地 Agent「${targetAgent.id}」已被禁用或不可用`);
+          }
+          return runExternalAgentFn(liveAgent, {
+            prompt: cmd.text,
+            sessionId: effectiveSessionId,
+            priorThread,
+            channel,
+            signal: controller.signal,
+          });
+        };
+        const preCheck = resolveLiveExternal();
+        if (preCheck.disabled) {
+          throw new Error(`本地 Agent「${targetAgent.id}」已被禁用或不可用`);
+        }
+        const needsWriteLock =
+          typeof communication?.withWorkspaceWriteLock === 'function' &&
+          (preCheck.liveAgent.sandbox || 'workspace-write') !== 'read-only';
+        const result = needsWriteLock
+          ? await communication.withWorkspaceWriteLock(async () => {
+              try {
+                const res = await invokeExternal();
+                return { ok: true, value: res };
+              } catch (err) {
+                if (err?.cancelState === 'detached') {
+                  const detachGuard = err.detachInfo
+                    ? {
+                        owner: `${targetAgent.id}:${err.detachInfo.threadId}`,
+                        reason: '工作区写锁保护：上一个写任务中断未确认终止，等待底层回合结束后自动解锁。',
+                        checkClearedFn: async () => !err.detachInfo.isStillRunning(),
+                      }
+                    : null;
+                  return { ok: false, status: 'detached', detachGuard, err };
+                }
+                throw err;
+              }
+            }, controller.signal).then((wrapped) => {
+              if (wrapped?.status === 'workspace_busy') {
+                throw new Error(wrapped.error || '工作区正被前一个未确认结束的写任务占用');
+              }
+              if (wrapped?.status === 'cancelled') {
+                controller.abort();
+                throw new Error('任务已被取消');
+              }
+              if (wrapped?.status === 'detached') {
+                throw wrapped.err || new Error('底层回合尚未确认终止');
+              }
+              return wrapped?.value ?? wrapped;
+            })
+          : await invokeExternal();
         const nextSessionId = result?.sessionId || priorSessionId || '';
         if (nextSessionId && typeof sessions.setThreadAgentSession === 'function') {
           sessions.setThreadAgentSession(thread.id, targetAgent.id, nextSessionId);

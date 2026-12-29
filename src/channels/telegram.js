@@ -360,6 +360,7 @@ export function startTelegramChannel({
   getConfig,
   getSessionStore,
   activeWatchers,
+  communication = null,
   onReloadRequested = null,
   log,
   fetchImpl = fetch,
@@ -459,8 +460,10 @@ export function startTelegramChannel({
           return sentKey;
         },
         config: freshConfig,
+        getConfig,
         sessions,
         activeWatchers,
+        communication,
         onReloadRequested,
         log,
       });

@@ -24,6 +24,26 @@
       }
     }
   },
+  "a2a": {
+    "enabled": true,
+    "maxRounds": 2,
+    "maxDepth": 1,
+    "defaultWriter": "antigravity",
+    "defaultReviewer": "codex",
+    "stepTimeoutSeconds": 300,
+    "participants": {
+      "reviewer": {
+        "provider": "codex",
+        "role": "代码与方案审查员",
+        "accessMode": "read-only"
+      },
+      "architect": {
+        "provider": "antigravity",
+        "role": "多仓技术架构师",
+        "accessMode": "read-only"
+      }
+    }
+  },
   "telegram": {
     "enabled": false,
     "botToken": "",

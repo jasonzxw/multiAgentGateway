@@ -58,8 +58,22 @@ multiAgentGateway/
 │   ├── status.mjs                               # 查看配置、渠道、Agent 与探针状态
 │   ├── cutover.sh                               # 从旧 .agents/feishu-bridge 一键切换脚本
 │   └── rollback.sh                              # 一键回滚到旧版 Sidecar 脚本
+├── packages/
+│   └── agent-communication/                     # 独立 A2A Agent 间通信包（零渠道依赖，可独立拆包）
+│       ├── package.json
+│       ├── src/
+│       │   ├── core/                            # broker（ask/compare/discuss/coop）与 policy 安全护栏
+│       │   ├── protocol/                        # 标准消息信封、Verdict 解析与报告格式化
+│       │   ├── storage/                         # 零依赖 JSONL 协作持久化（可插拔）
+│       │   ├── server.js                        # 本机 chmod 600 Unix Socket JSON-RPC 服务
+│       │   ├── client.js                        # 零依赖 JS SDK
+│       │   ├── cli.js                           # `mag` 命令行工具
+│       │   └── mcp.js                           # 超薄 stdio MCP Server（供 AG / Codex / Claude 主动互调）
+│       └── test/
 ├── src/
-│   ├── index.js                                 # 独立网关主入口（含优雅退出与保洁调度）
+│   ├── index.js                                 # 独立网关主入口（支持 all / agents / channels 三种模式）
+│   ├── agent-runtime.js                         # 统一 Agent 执行层（抹平 AG / Codex / CLI / HTTP 与逻辑角色）
+│   ├── communication.js                         # A2A 独立通信包集成层
 │   ├── config.js                                # 配置加载与文件变更热重载
 │   ├── runtime.js                               # Antigravity 探针运行态解析（校验 PID 与心跳）
 │   ├── antigravity.js                           # Antigravity HTTP Connect 与 agentapi 封装
@@ -231,6 +245,45 @@ npm run status
 ```
 > HTTP Agent 会自动携带当前会话历史 `turns` 构造多轮 `messages` 上下文。
 
+### 4. 独立 Agent 间通信（A2A：CLI & MCP Server）
+
+即使不配置或关闭所有 IM 渠道，也可单独运行 Agent 间通信内核（`npm run start:agents`），在终端、Antigravity、Codex、Claude Code 之间实现受控双向协作：
+
+```bash
+# 仅启动 Agent 通信服务（不启微信/飞书/TG）
+npm run start:agents
+
+# 命令行直接调用（CLI）
+npm run mag -- agents
+npm run mag -- ask codex "检查这段代码的并发安全问题"
+npm run mag -- compare antigravity,codex "用乐观锁还是分布式锁更稳？"
+npm run mag -- coop "为订单回调补充幂等校验" --writer antigravity --reviewer codex
+npm run mag -- history
+```
+
+#### 在 Antigravity / Codex / Claude Code 中注册 MCP Server
+本包内置超薄 stdio MCP Server（暴露 4 个核心工具：`list_agents`、`ask_agent`、`discuss_agents`、`get_conversation`），内部通过 `chmod 600` 本机 Unix Socket（`~/.multi-agent-gateway/a2a.sock`）连到唯一常驻网关，零端口冲突、共用唯一 Codex 连接池与安全护栏：
+
+```json
+{
+  "mcpServers": {
+    "agent-communication": {
+      "command": "node",
+      "args": ["<GATEWAY_DIR>/packages/agent-communication/src/mcp.js"],
+      "env": {
+        "MAG_CALLER_AGENT": "codex"
+      }
+    }
+  }
+}
+```
+> 在 Antigravity 中注册时将 `MAG_CALLER_AGENT` 改为 `"antigravity"`。
+>
+> **安全与执行器能力边界说明**：
+> - **只读保障分层**：`codex` / `reviewer` 由底层 `codex app-server` 执行 OS/沙箱级 `sandbox="read-only"` 强制约束（`readOnlyEnforcement: "sandbox"`）；`antigravity`、通用 CLI 与 HTTP Agent 缺乏统一原生沙箱接口，只读主要通过系统提示词约束（`readOnlyEnforcement: "prompt"`），高信任只读审查建议优先使用 `codex` / `reviewer`。
+> - **取消语义分层**：排队中任务取消会直接拦截不启动；运行中 Codex 取消会发送原生 `turn/interrupt`；Antigravity 目前无官方取消 RPC，取消时会返回 `detached`（已停止监听，底层对话可能仍在客户端继续执行）。
+> - **硬护栏**：`maxDepth=1` 防 Agent 互调死循环、`/coop` 全流程（开发→评审→修复）持有工作区独占写锁，且任何来自其他 Agent 的「确认」绝不会被视作人类授权。
+
 ---
 
 ## 六、日常聊天指令速查
@@ -245,7 +298,12 @@ npm run status
 | `/ls`（或 `/topics`） | 查看最近活跃话题列表（含编号、Agent 徽标、时间与摘要） |
 | `/rename <新话题名>` | 重命名当前活跃话题（或设置待生效的话题名） |
 | `/del <编号或话题名>` | 删除不再需要的旧话题并释放对应 Codex 线程锁 |
-| `/stop`（或 `/cancel`） | 立即中止当前聊天正在监控/执行的任务并释放 Codex 锁 |
+| `/compare <问题>` | 并发只读询问 Antigravity + Codex，输出多模型观点对比（不影响当前话题） |
+| `/review <目标>` | 纯只读审查（默认路由至 `reviewer` 角色，不修改工作区代码） |
+| `/coop <任务>` | 启动有界交叉评审闭环：Antigravity 执行 → Codex 只读评审 → 按需修正（不影响当前话题） |
+| `/discuss <议题>` | 多模型有界讨论并提炼最终收敛结论（只读模式） |
+| `/ask <agent/角色> <问题>` | 单次只读咨询指定 Agent 或逻辑角色（如 `/ask reviewer 检查并发风险`） |
+| `/stop`（或 `/cancel`） | 立即中止当前聊天正在监控/执行的任务（含 A2A 协作任务）并释放 Codex 锁 |
 | `/reload` | 优雅重启网关进程（`launchd` 1~3 秒自动拉起，无需触碰 Antigravity） |
 | 直接发消息 / 语音 | 默认发给当前会话 Agent（未切换时为 **Antigravity**）；1.5s 内连发的文字和截图会自动合并成同一轮；微信长按「引用」历史回复可自动跳回旧会话续聊 |
 | `/gpt <任务>` / `/codex <任务>` | 路由到本地 **ChatGPT / Codex**（原线程续聊、桌面端侧边栏可见、支持图片视觉输入与生图/交付物回传） |

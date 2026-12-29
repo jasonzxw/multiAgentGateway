@@ -115,6 +115,7 @@ export function startHousekeeping({
       cfg.weixin?.deliverablesDir,
       cfg.feishuInboxDir,
       cfg.telegramInboxDir,
+      cfg.a2a?.storageDir,
       path.join(cfg.dataDir, 'replied'),
     ].filter(Boolean);
     return runHousekeepingOnce({

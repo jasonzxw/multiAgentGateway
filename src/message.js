@@ -180,9 +180,16 @@ export function formatCommandsHelpText(agentRegistry = null) {
 
   lines.push(
     '',
+    '【多 Agent 协作（A2A，不影响当前话题）】',
+    '- /compare <问题> ：并发询问 Antigravity + Codex（只读对比结论）',
+    '- /review <目标> ：纯只读审查（默认交由 reviewer 角色评审，不修改代码）',
+    '- /coop <任务> ：Antigravity 执行 → Codex 只读评审 → 按需修正闭环',
+    '- /discuss <议题> ：多模型有界讨论并提炼收敛结论',
+    '- /ask <agent/角色> <问题> ：单次只读咨询（如 /ask reviewer 检查并发风险）',
+    '',
     '【控制与状态】',
-    '- /stop 或 /cancel ：立即中止当前会话正在执行的任务',
-    '- /status ：查看网关 PID、运行时长、Antigravity 探针与各 Agent 在线状态',
+    '- /stop 或 /cancel ：立即中止当前会话正在执行的任务（含协作任务）',
+    '- /status ：查看网关 PID、运行时长、Antigravity 探针、A2A 通信与各 Agent 状态',
     '- /reload ：远程平滑重启独立网关（约 1~2 秒恢复，无需重启 Antigravity）',
     '- /order 或 /help ：查看本指令清单',
   );
@@ -261,6 +268,60 @@ export function parseUserCommand(rawText, agentRegistry = null) {
       topic: String(delMatch[1] || '').trim(),
       agent: '',
       text: '',
+    };
+  }
+
+  const compareMatch = trimmed.match(/^\/(?:compare|对比)\s+([\s\S]+)$/i);
+  if (compareMatch) {
+    return {
+      action: 'compare',
+      forceNew: false,
+      agent: '',
+      text: String(compareMatch[1] || '').trim(),
+    };
+  }
+
+  const coopMatch = trimmed.match(/^\/(?:coop|协作)\s+([\s\S]+)$/i);
+  if (coopMatch) {
+    return {
+      action: 'coop',
+      forceNew: false,
+      agent: '',
+      text: String(coopMatch[1] || '').trim(),
+    };
+  }
+
+  const reviewMatch = trimmed.match(/^\/(?:review|评审)\s+([\s\S]+)$/i);
+  if (reviewMatch) {
+    return {
+      action: 'ask_agent',
+      forceNew: false,
+      agent: 'reviewer',
+      rawAgent: 'reviewer',
+      text: String(reviewMatch[1] || '').trim(),
+    };
+  }
+
+  const discussMatch = trimmed.match(/^\/(?:discuss|讨论)\s+([\s\S]+)$/i);
+  if (discussMatch) {
+    return {
+      action: 'discuss',
+      forceNew: false,
+      agent: '',
+      text: String(discussMatch[1] || '').trim(),
+    };
+  }
+
+  const askMatch = trimmed.match(/^\/(?:ask|咨询)\s+([a-zA-Z0-9._-]+)\s+([\s\S]+)$/i);
+  if (askMatch) {
+    const requested = String(askMatch[1] || '').trim().toLowerCase();
+    const resolved = agentRegistry?.aliasToId?.[requested] || requested;
+    return {
+      action: 'ask_agent',
+      forceNew: false,
+      agent: resolved,
+      rawAgent: requested,
+      text: String(askMatch[2] || '').trim(),
     };
   }
 
@@ -391,14 +452,28 @@ export function buildConversationPayload({
   priorThread = null,
   channel = 'feishu',
 }) {
+  const isA2a = channel === 'a2a';
   const isTelegram = channel === 'telegram';
   const isWeixin = channel === 'weixin';
-  const channelLabel = isTelegram ? 'Telegram' : isWeixin ? '微信' : '飞书';
-  const titlePrefix = isTelegram ? 'TG' : isWeixin ? 'WX' : '飞书';
-  const tagName = isTelegram ? 'telegram' : isWeixin ? 'weixin' : 'feishu';
+  const channelLabel = isA2a ? 'A2A 内部协作' : isTelegram ? 'Telegram' : isWeixin ? '微信' : '飞书';
+  const titlePrefix = isA2a ? 'A2A' : isTelegram ? 'TG' : isWeixin ? 'WX' : '飞书';
+  const tagName = isA2a ? 'a2a' : isTelegram ? 'telegram' : isWeixin ? 'weixin' : 'feishu';
   const cleanText = String(text || '').trim();
   const firstLine = cleanText.split(/\r?\n/)[0] || `${channelLabel}任务`;
   const shortTitle = firstLine.length > 32 ? `${firstLine.slice(0, 32)}…` : firstLine;
+
+  if (isA2a) {
+    const payload = {
+      title: `${titlePrefix}: ${shortTitle}`,
+      model,
+      tags: [tagName],
+      prompt: [{ text: cleanText }],
+    };
+    if (projectId) {
+      payload.projectId = projectId;
+    }
+    return payload;
+  }
 
   const priorTurns = Array.isArray(priorThread?.turns) ? priorThread.turns : [];
   const isContinuation = priorTurns.length > 0;

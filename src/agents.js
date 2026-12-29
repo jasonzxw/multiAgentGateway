@@ -471,8 +471,9 @@ export class CodexAppServerClient {
     this.initPromise = null;
     this.nextRpcId = 1;
     this.pendingRpc = new Map();
-    this.loadedThreads = new Set();
+    this.loadedThreads = new Map();
     this.activeTurns = new Map();
+    this.detachedTurns = new Map();
     this.idleTimers = new Map();
     this.stderrBuf = '';
   }
@@ -484,6 +485,7 @@ export class CodexAppServerClient {
 
     this.loadedThreads.clear();
     this.pendingRpc.clear();
+    this.#clearAllDetachedTurns();
     this.stderrBuf = '';
 
     const child = this.spawnImpl(this.bin, ['app-server', '--listen', 'stdio://'], {
@@ -518,6 +520,7 @@ export class CodexAppServerClient {
         turnCtx.fail(new Error(reason));
       }
       this.activeTurns.clear();
+      this.#clearAllDetachedTurns();
     };
 
     child.on('error', (err) => {
@@ -560,31 +563,56 @@ export class CodexAppServerClient {
     this.child.stdin.write(`${JSON.stringify(obj)}\n`);
   }
 
-  callRpc(method, params) {
+  callRpc(method, params, timeoutMs = 0) {
     return new Promise((resolve, reject) => {
       const id = this.nextRpcId;
       this.nextRpcId += 1;
-      this.pendingRpc.set(id, { resolve, reject, method });
+      let timer = null;
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+      };
+      this.pendingRpc.set(id, {
+        resolve: (val) => {
+          cleanup();
+          resolve(val);
+        },
+        reject: (err) => {
+          cleanup();
+          reject(err);
+        },
+        method,
+      });
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (this.pendingRpc.has(id)) {
+            this.pendingRpc.delete(id);
+            reject(new Error(`${method} 超时 (${timeoutMs}ms)`));
+          }
+        }, timeoutMs);
+        timer.unref?.();
+      }
       try {
         this.sendJson({ id, method, params });
       } catch (err) {
+        cleanup();
         this.pendingRpc.delete(id);
         reject(err);
       }
     });
   }
 
-  touchThread(threadId) {
+  touchThread(threadId, sandbox = '') {
     if (!threadId) return;
-    this.loadedThreads.add(threadId);
+    const prevSandbox = this.loadedThreads.get(threadId);
+    this.loadedThreads.set(threadId, sandbox || prevSandbox || 'workspace-write');
     const prev = this.idleTimers.get(threadId);
     if (prev) clearTimeout(prev);
     if (this.idleUnsubscribeMs > 0) {
-      const timer = setTimeout(() => {
+      const idleTimer = setTimeout(() => {
         void this.releaseThread(threadId);
       }, this.idleUnsubscribeMs);
-      timer.unref?.();
-      this.idleTimers.set(threadId, timer);
+      idleTimer.unref?.();
+      this.idleTimers.set(threadId, idleTimer);
     }
   }
 
@@ -606,10 +634,60 @@ export class CodexAppServerClient {
     }
   }
 
+  #clearAllDetachedTurns() {
+    for (const set of this.detachedTurns.values()) {
+      for (const entry of set) {
+        try {
+          entry.resolve();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.detachedTurns.clear();
+  }
+
+  #addDetachedTurn(threadId, turnId, resolve) {
+    let set = this.detachedTurns.get(threadId);
+    if (!set) {
+      set = new Set();
+      this.detachedTurns.set(threadId, set);
+    }
+    const entry = { turnId: String(turnId || ''), resolve };
+    set.add(entry);
+    return entry;
+  }
+
+  #resolveDetachedTurns(threadId, completedTurnId = '') {
+    const set = this.detachedTurns.get(threadId);
+    if (!set) return;
+    const targetId = String(completedTurnId || '').trim();
+    if (!targetId) return;
+    for (const entry of Array.from(set)) {
+      if (entry.turnId && entry.turnId === targetId) {
+        set.delete(entry);
+        try {
+          entry.resolve();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (set.size === 0) {
+      this.detachedTurns.delete(threadId);
+    }
+  }
+
+  #isDetachedEntryRunning(threadId, entry) {
+    const set = this.detachedTurns.get(threadId);
+    return Boolean(set && set.has(entry));
+  }
+
   dispose() {
     for (const timer of this.idleTimers.values()) clearTimeout(timer);
     this.idleTimers.clear();
     this.loadedThreads.clear();
+    this.#clearAllDetachedTurns();
     const child = this.child;
     this.child = null;
     this.initPromise = null;
@@ -653,6 +731,9 @@ export class CodexAppServerClient {
     }
 
     const threadId = String(msg.params?.threadId || '');
+    if (msg.method === 'turn/completed' && threadId && this.detachedTurns.has(threadId)) {
+      this.#resolveDetachedTurns(threadId, msg.params?.turn?.id || '');
+    }
     const turnCtx = threadId ? this.activeTurns.get(threadId) : null;
     if (!turnCtx) return;
 
@@ -693,12 +774,30 @@ export class CodexAppServerClient {
             .slice(-1)[0] || '';
       }
 
-      if (turn.status === 'failed' && !turnCtx.finalAgentText) {
-        const errDetail = turn.error?.message || turn.error?.additionalDetails || 'Codex 回合执行失败';
+      if (turnCtx.abortRequested) {
+        const err = new Error(
+          turnCtx.abortIsTimeout
+            ? `Codex 执行超时（超过 ${turnCtx.timeoutSeconds || 600} 秒，底层回合已结束）`
+            : 'Codex 执行已被新消息或手动取消（底层回合已确认结束）',
+        );
+        err.code = turnCtx.abortIsTimeout ? 'ETIMEDOUT' : 'ECANCELLED';
+        err.cancelState = turnCtx.abortIsTimeout ? 'timeout' : 'cancelled';
+        turnCtx.fail(err);
+        return;
+      }
+
+      if (turn.status && turn.status !== 'completed') {
+        const errDetail =
+          turn.error?.message ||
+          turn.error?.additionalDetails ||
+          `Codex 回合未正常完成（status=${turn.status}）`;
         const loginHint = /login|auth|unauthorized|401|not logged in/i.test(errDetail)
           ? '\n提示：请在终端运行一次 `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex login` 完成登录。'
           : '';
-        turnCtx.fail(new Error(`Codex 执行失败：${errDetail}${loginHint}`));
+        const partialHint = turnCtx.finalAgentText
+          ? `\n（失败前已输出片段：${turnCtx.finalAgentText.slice(0, 120)}）`
+          : '';
+        turnCtx.fail(new Error(`Codex 执行失败：${errDetail}${loginHint}${partialHint}`));
         return;
       }
 
@@ -715,34 +814,49 @@ export class CodexAppServerClient {
     model = '',
     channel = '',
     timeoutSeconds = 600,
+    interruptConfirmMs = 1500,
     signal,
     existsFn = (p) => fs.existsSync(p),
     generatedImagesRoot = DEFAULT_CODEX_GENERATED_IMAGES_DIR,
   }) {
     await this.ensureStarted();
 
+    const effectiveSandbox = sandbox || 'workspace-write';
     let activeThreadId = '';
     let resumed = false;
 
     if (sessionId && this.loadedThreads.has(sessionId)) {
-      // Already loaded in this persistent app-server: send turn directly in-place!
-      activeThreadId = sessionId;
-      resumed = true;
-    } else if (sessionId) {
+      const loadedSandbox = this.loadedThreads.get(sessionId);
+      if (loadedSandbox === effectiveSandbox) {
+        // Already loaded with identical sandbox: send turn directly in-place!
+        activeThreadId = sessionId;
+        resumed = true;
+      } else {
+        // Sandbox changed (e.g. workspace-write -> read-only): MUST unload before resuming!
+        await this.releaseThread(sessionId);
+      }
+    }
+
+    if (!activeThreadId && sessionId) {
       const resumeParams = {
         threadId: sessionId,
         cwd: cwd || this.cwd,
-        sandbox: sandbox || 'workspace-write',
+        sandbox: effectiveSandbox,
         approvalPolicy: 'never',
       };
       if (model) resumeParams.model = model;
-      const resumeRes = await this.callRpc('thread/resume', resumeParams);
-      activeThreadId = resumeRes?.thread?.id || sessionId;
-      resumed = true;
-    } else {
+      try {
+        const resumeRes = await this.callRpc('thread/resume', resumeParams);
+        activeThreadId = resumeRes?.thread?.id || sessionId;
+        resumed = true;
+      } catch (err) {
+        err.isResumeError = true;
+        throw err;
+      }
+    } else if (!activeThreadId) {
       const startParams = {
         cwd: cwd || this.cwd,
-        sandbox: sandbox || 'workspace-write',
+        sandbox: effectiveSandbox,
         approvalPolicy: 'never',
         ephemeral: false,
       };
@@ -762,20 +876,26 @@ export class CodexAppServerClient {
       }
     }
 
-    this.touchThread(activeThreadId);
+    this.touchThread(activeThreadId, effectiveSandbox);
 
     const beforeImages = snapshotDirectoryFiles(path.join(generatedImagesRoot, activeThreadId));
 
     const replyText = await new Promise((resolve, reject) => {
       let settled = false;
+      let timer = null;
+      let abortInProgress = false;
       const turnCtx = {
         turnId: '',
+        detachedEntry: null,
+        timeoutSeconds,
+        abortRequested: false,
+        abortIsTimeout: false,
         finalAgentText: '',
         deltaByItemId: new Map(),
         succeed: (text) => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           if (signal) signal.removeEventListener('abort', onAbort);
           if (this.activeTurns.get(activeThreadId) === turnCtx) {
             this.activeTurns.delete(activeThreadId);
@@ -785,7 +905,7 @@ export class CodexAppServerClient {
         fail: (err) => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           if (signal) signal.removeEventListener('abort', onAbort);
           if (this.activeTurns.get(activeThreadId) === turnCtx) {
             this.activeTurns.delete(activeThreadId);
@@ -794,19 +914,85 @@ export class CodexAppServerClient {
         },
       };
 
+      const requestInterruptAndSettle = async ({ isTimeout = false } = {}) => {
+        if (settled || abortInProgress) return;
+        abortInProgress = true;
+        turnCtx.abortRequested = true;
+        turnCtx.abortIsTimeout = isTimeout;
+        if (timer) clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', onAbort);
+
+        const interruptParams = { threadId: activeThreadId };
+        if (turnCtx.turnId) interruptParams.turnId = turnCtx.turnId;
+
+        let interruptAccepted = false;
+        let interruptErr = '';
+        try {
+          await this.callRpc('turn/interrupt', interruptParams, interruptConfirmMs);
+          interruptAccepted = true;
+        } catch (err) {
+          interruptErr = err?.message || String(err);
+        }
+
+        // If native turn/completed already settled turnCtx while awaiting turn/interrupt, we're done!
+        if (settled) return;
+
+        // If turn/interrupt was accepted, give native turn/completed a brief window to arrive cleanly.
+        if (interruptAccepted) {
+          await new Promise((r) => setTimeout(r, Math.min(200, interruptConfirmMs)));
+          if (settled) return;
+        }
+
+        // Underlying turn is STILL running (interrupt rejected or turn/completed has not arrived).
+        // Mark as detached and track by exact entry (threadId + turnId, backfilled if turn/start resolves late)!
+        const detachedTurnId = String(turnCtx.turnId || '');
+        let resolveBgDone;
+        const bgDonePromise = new Promise((r) => {
+          resolveBgDone = r;
+        });
+        const detachedEntry = this.#addDetachedTurn(activeThreadId, detachedTurnId, resolveBgDone);
+        turnCtx.detachedEntry = detachedEntry;
+
+        const err = new Error(
+          isTimeout
+            ? `Codex 执行超时（超过 ${timeoutSeconds} 秒，底层回合尚未确认结束）`
+            : `Codex 取消请求未确认终止（${interruptErr || '等待底层 turn/completed'}），已转为 detached 状态保护工作区写锁`,
+        );
+        err.code = isTimeout ? 'ETIMEDOUT' : 'EDETACHED';
+        err.cancelState = 'detached';
+        err.detachInfo = {
+          agentId: 'codex',
+          threadId: activeThreadId,
+          get turnId() {
+            return detachedEntry.turnId;
+          },
+          waitUntilSettled: () => bgDonePromise,
+          isStillRunning: () => this.#isDetachedEntryRunning(activeThreadId, detachedEntry),
+        };
+        turnCtx.fail(err);
+      };
+
       const onAbort = () => {
-        turnCtx.fail(new Error('Codex 执行已被新消息或手动取消'));
+        if (!turnCtx.turnId && !this.activeTurns.has(activeThreadId)) {
+          const err = new Error('Codex 执行已被新消息或手动取消');
+          err.cancelState = 'cancelled';
+          turnCtx.fail(err);
+          return;
+        }
+        void requestInterruptAndSettle({ isTimeout: false });
       };
       if (signal) {
         if (signal.aborted) {
-          onAbort();
+          const err = new Error('Codex 执行已被新消息或手动取消');
+          err.cancelState = 'cancelled';
+          turnCtx.fail(err);
           return;
         }
         signal.addEventListener('abort', onAbort, { once: true });
       }
 
-      const timer = setTimeout(() => {
-        turnCtx.fail(new Error(`Codex 执行超时（超过 ${timeoutSeconds} 秒）`));
+      timer = setTimeout(() => {
+        void requestInterruptAndSettle({ isTimeout: true });
       }, timeoutSeconds * 1000);
 
       this.activeTurns.set(activeThreadId, turnCtx);
@@ -821,13 +1007,16 @@ export class CodexAppServerClient {
       this.callRpc('turn/start', turnParams)
         .then((turnStarted) => {
           turnCtx.turnId = turnStarted?.turn?.id || '';
+          if (turnCtx.detachedEntry && turnCtx.turnId) {
+            turnCtx.detachedEntry.turnId = turnCtx.turnId;
+          }
         })
         .catch((err) => {
           turnCtx.fail(err);
         });
     });
 
-    this.touchThread(activeThreadId);
+    this.touchThread(activeThreadId, effectiveSandbox);
     const generatedFiles = collectNewGeneratedImages(activeThreadId, beforeImages, { generatedImagesRoot });
 
     return {
@@ -858,7 +1047,7 @@ export async function releaseCodexThread(threadId) {
 
 export async function disposeAllCodexClients() {
   for (const client of codexClientPool.values()) {
-    const activeIds = Array.from(client.loadedThreads || []);
+    const activeIds = Array.from(client.loadedThreads?.keys?.() || []);
     for (const tid of activeIds) {
       await client.releaseThread(tid);
     }
@@ -903,7 +1092,9 @@ export async function runCodexAppServerAgent(
           generatedImagesRoot,
         });
       } catch (err) {
-        if (signal?.aborted) throw err;
+        // ONLY fall back to a fresh session if thread/resume itself failed BEFORE turn/start was submitted.
+        // Never replay an already-started turn (prevents duplicate file edits / external side effects)!
+        if (signal?.aborted || !err?.isResumeError) throw err;
         const fallbackPrompt = buildFallbackPromptWithHistory(prompt, priorThread);
         return await targetClient.runTurn({
           prompt: fallbackPrompt,
@@ -994,12 +1185,13 @@ export async function runCodexExecAgent(
       if (res.timedOut) {
         throw new Error(`Codex 执行超时（超过 ${agent.timeoutSeconds || 600} 秒）`);
       }
-      if (res.code !== 0 && !replyText) {
+      if (res.code !== 0) {
         const errDetail = parsed.errors.join('; ') || res.stderr.trim() || res.stdout.trim() || `退出码 ${res.code}`;
         const loginHint = /login|auth|unauthorized|401|not logged in/i.test(errDetail)
           ? '\n提示：请在终端运行一次 `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex login` 完成登录。'
           : '';
-        throw new Error(`Codex 执行失败：${errDetail.slice(0, 600)}${loginHint}`);
+        const partialHint = replyText ? `\n（失败前已输出片段：${replyText.slice(0, 120)}）` : '';
+        throw new Error(`Codex 执行失败：${errDetail.slice(0, 600)}${loginHint}${partialHint}`);
       }
 
       return {
@@ -1020,8 +1212,12 @@ export async function runCodexExecAgent(
     try {
       return await invokeOnce(prompt, sessionId);
     } catch (err) {
-      if (signal?.aborted) throw err;
-      // Fallback to a fresh Codex session with conversation history if resume fails
+      // Never replay writable turns; for read-only only fallback when session/thread itself is missing.
+      const isReadOnly = agent.sandbox === 'read-only';
+      const isMissingSession = /not found|no such|invalid session|unknown thread|conversation.*not exist/i.test(
+        String(err?.message || ''),
+      );
+      if (signal?.aborted || !isReadOnly || !isMissingSession) throw err;
       const fallbackPrompt = buildFallbackPromptWithHistory(prompt, priorThread);
       return await invokeOnce(fallbackPrompt, '');
     }

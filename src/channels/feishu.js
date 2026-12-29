@@ -190,6 +190,7 @@ export function startFeishuChannel({
   getConfig,
   getSessionStore,
   activeWatchers,
+  communication = null,
   onReloadRequested = null,
   log,
 }) {
@@ -239,8 +240,10 @@ export function startFeishuChannel({
         text: mergedText,
         replyFn: (replyTextBody) => replyFeishuText(client, last.messageId, replyTextBody, log),
         config: freshConfig,
+        getConfig,
         sessions,
         activeWatchers,
+        communication,
         onReloadRequested,
         log,
       });
